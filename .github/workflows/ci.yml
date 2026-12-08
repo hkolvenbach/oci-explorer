@@ -57,6 +57,25 @@ jobs:
       - name: Run go vet
         run: go vet ./...
 
+      # CI (and govulncheck) use the go.mod toolchain; the shipped image is
+      # built with the Dockerfile's golang image (GOTOOLCHAIN=local). They
+      # must match, or we scan one Go and ship another. A Dependabot golang
+      # bump fails here until the go.mod toolchain line is bumped too.
+      - name: Check Go toolchain matches Dockerfile
+        run: |
+          set -euo pipefail
+          MOD=$(go mod edit -json | jq -r '.Toolchain // empty' | sed 's/^go//')
+          DOCKER=$(grep -oE 'golang:[0-9]+\.[0-9]+\.[0-9]+' Dockerfile | head -1 | cut -d: -f2)
+          if [ -z "$MOD" ] || [ -z "$DOCKER" ]; then
+            echo "::error::Could not read Go version (go.mod toolchain='$MOD', Dockerfile golang='$DOCKER')"
+            exit 1
+          fi
+          if [ "$MOD" != "$DOCKER" ]; then
+            echo "::error file=go.mod::go.mod toolchain go$MOD does not match Dockerfile golang:$DOCKER. Run: go mod edit -toolchain=go$DOCKER"
+            exit 1
+          fi
+          echo "Go toolchain in sync: $MOD"
+
   vulncheck:
     runs-on: ubuntu-latest
     permissions:
