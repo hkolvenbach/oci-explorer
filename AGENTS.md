@@ -157,7 +157,8 @@ It also runs daily on a schedule, because Dependabot PRs are auto-merged with `G
 
 - Dependabot PRs (gomod, npm `/web`, GitHub Actions incl. composite actions, Docker) are auto-merged by `.github/workflows/dependabot-automerge.yml` once the required checks in the `main` ruleset pass: `test`, `lint`, `vulncheck` (CI) and `Analyze (*)` (CodeQL). A failing check leaves the PR open.
 - CodeQL runs as an advanced setup in `.github/workflows/codeql.yml`. The repository's CodeQL "default setup" must stay disabled, otherwise SARIF uploads from the workflow are rejected.
-- The Go version lives only in `go.mod` (workflows use `go-version-file: go.mod`) plus the `golang:` image in the `Dockerfile`. Bump both together when `govulncheck` reports standard-library vulnerabilities.
+- The Go version is pinned in two places that must match: the `toolchain` line in `go.mod` (workflows use `go-version-file: go.mod`, which reads it) and the `golang:` image in the `Dockerfile` (the image sets `GOTOOLCHAIN=local`, so it builds with its own Go). The `go` line is the language minimum (`1.27.0`), not the build version.
+- The CI `lint` job fails if the two differ. Dependabot keeps bumping the `golang` image; its PR fails that check (so it is not auto-merged) until you push `go mod edit -toolchain=go<version>` onto it.
 
 ### Go Conventions
 
