@@ -1,0 +1,64 @@
+name: CodeQL
+
+# Advanced CodeQL setup. Replaces the repository's "default setup", which
+# silently stopped running scheduled scans and skipped Dependabot PRs.
+# Default setup must stay disabled (Settings → Code security → CodeQL) or
+# GitHub rejects the SARIF uploaded by this workflow.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: '27 9 * * 3' # Weekly, Wednesday 09:27 UTC
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  analyze:
+    name: Analyze (${{ matrix.language }})
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - language: actions
+            build-mode: none
+          - language: go
+            build-mode: manual
+          - language: javascript-typescript
+            build-mode: none
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.build-mode }}
+          queries: security-extended
+
+      # The Go binary embeds web/dist, so the frontend must exist before
+      # the traced Go build.
+      - if: matrix.build-mode == 'manual'
+        uses: ./.github/actions/build-frontend
+
+      - if: matrix.build-mode == 'manual'
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+
+      - if: matrix.build-mode == 'manual'
+        name: Build Go code
+        run: go build ./...
+
+      - uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          category: /language:${{ matrix.language }}
