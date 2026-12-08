@@ -1109,6 +1109,10 @@ components:
           example: application/vnd.oci.image.manifest.v1+json
         digest:
           type: string
+          description: >-
+            Artifact digest. For Docker BuildKit attestations this is the attestation
+            manifest digest, so the SBOM and provenance rows of one platform share a
+            digest and differ in type and artifactType.
           pattern: '^sha256:[a-f0-9]{64}$'
           example: sha256:a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2
         size:
