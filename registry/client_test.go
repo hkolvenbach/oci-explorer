@@ -1506,6 +1506,9 @@ const (
 	VEXViaCosignTag VEXDiscoveryMethod = "cosign-att-tag"
 	// VEXViaOCIReferrers — VEX discovered via OCI 1.1 Referrers API
 	VEXViaOCIReferrers VEXDiscoveryMethod = "oci-referrers-api"
+	// VEXViaReferrersTagSchema — discovered via the OCI referrers tag schema
+	// fallback (an index tagged sha256-<hex>) on registries without the Referrers API
+	VEXViaReferrersTagSchema VEXDiscoveryMethod = "oci-referrers-tag-schema"
 	// VEXViaBuildKit — VEX embedded in Docker BuildKit attestation manifest layers
 	VEXViaBuildKit VEXDiscoveryMethod = "buildkit-attestation"
 	// VEXNone — no VEX attached (tests graceful absence)
