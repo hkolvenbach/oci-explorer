@@ -1492,55 +1492,64 @@ var (
 	oidSigstoreIssuerV2 = asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 57264, 1, 8}
 )
 
-// extractSignatureInfo extracts cosign signature verification details from
-// the certificate embedded in the signature manifest annotation.
-func (c *Client) extractSignatureInfo(ref name.Reference, digest string) (*SignatureInfo, error) {
-	repo := ref.Context()
-	manifestRef, err := name.NewDigest(fmt.Sprintf("%s@%s", repo.String(), digest))
-	if err != nil {
-		return nil, fmt.Errorf("invalid manifest reference: %w", err)
+// cosignSignPredicateTypePrefix identifies the in-toto predicate type that
+// cosign v3 uses when `cosign sign` emits a Sigstore bundle: a DSSE envelope
+// wrapping a statement with predicateType https://sigstore.dev/cosign/sign/v1.
+// Such bundles are image signatures, not attestations.
+const cosignSignPredicateTypePrefix = "https://sigstore.dev/cosign/sign/"
+
+// maxSigstoreBundleSize caps how much of a Sigstore bundle blob is read when
+// extracting the signing certificate. Real bundles are around 10 KiB.
+const maxSigstoreBundleSize = 1 << 20
+
+// sigstoreBundle is the subset of a Sigstore bundle (v0.1–v0.3) needed to
+// recover the Fulcio signing certificate. v0.3 bundles carry a single leaf
+// certificate; v0.1/v0.2 bundles carry a chain whose first entry is the leaf.
+// Protobuf-JSON encodes bytes as standard base64, which []byte decodes.
+type sigstoreBundle struct {
+	VerificationMaterial struct {
+		Certificate *struct {
+			RawBytes []byte `json:"rawBytes"`
+		} `json:"certificate"`
+		X509CertificateChain *struct {
+			Certificates []struct {
+				RawBytes []byte `json:"rawBytes"`
+			} `json:"certificates"`
+		} `json:"x509CertificateChain"`
+	} `json:"verificationMaterial"`
+}
+
+// parseBundleCertificate extracts the leaf signing certificate from a Sigstore
+// bundle JSON document. It returns (nil, nil) when the bundle has no
+// certificate (e.g. key-based signing with a public key hint).
+func parseBundleCertificate(data []byte) (*x509.Certificate, error) {
+	var bundle sigstoreBundle
+	if err := json.Unmarshal(data, &bundle); err != nil {
+		return nil, fmt.Errorf("failed to parse sigstore bundle: %w", err)
 	}
 
-	desc, err := remote.Get(manifestRef, remote.WithAuthFromKeychain(c.keychain))
-	if err != nil {
-		return nil, fmt.Errorf("failed to fetch signature manifest: %w", err)
+	var der []byte
+	vm := bundle.VerificationMaterial
+	if vm.Certificate != nil {
+		der = vm.Certificate.RawBytes
+	} else if vm.X509CertificateChain != nil && len(vm.X509CertificateChain.Certificates) > 0 {
+		der = vm.X509CertificateChain.Certificates[0].RawBytes
 	}
-
-	// Parse manifest to get layers/annotations
-	var manifestData struct {
-		Layers []struct {
-			Annotations map[string]string `json:"annotations"`
-		} `json:"layers"`
-	}
-	if err := json.Unmarshal(desc.Manifest, &manifestData); err != nil {
-		return nil, fmt.Errorf("failed to parse signature manifest: %w", err)
-	}
-
-	// Look for the cosign certificate annotation on layers
-	var certPEM string
-	for _, layer := range manifestData.Layers {
-		if cert, ok := layer.Annotations["dev.sigstore.cosign/certificate"]; ok {
-			certPEM = cert
-			break
-		}
-	}
-
-	if certPEM == "" {
-		logVerbose("No cosign certificate found in signature manifest %s", truncateDigest(digest))
+	if len(der) == 0 {
 		return nil, nil
 	}
 
-	// Parse PEM certificate
-	block, _ := pem.Decode([]byte(certPEM))
-	if block == nil {
-		return nil, fmt.Errorf("failed to decode PEM certificate")
-	}
-
-	cert, err := x509.ParseCertificate(block.Bytes)
+	cert, err := x509.ParseCertificate(der)
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse certificate: %w", err)
+		return nil, fmt.Errorf("failed to parse bundle certificate: %w", err)
 	}
+	return cert, nil
+}
 
+// signatureInfoFromCert reads the signer identity (email or URI SAN) and the
+// OIDC issuer (Fulcio extension) from a signing certificate. It returns nil
+// when neither is present.
+func signatureInfoFromCert(cert *x509.Certificate) *SignatureInfo {
 	info := &SignatureInfo{}
 
 	// Extract identity from SAN (email or URI)
@@ -1566,10 +1575,91 @@ func (c *Client) extractSignatureInfo(ref name.Reference, digest string) (*Signa
 	}
 
 	if info.Identity == "" && info.Issuer == "" {
+		return nil
+	}
+	return info
+}
+
+// extractSignatureInfo extracts signer details from a signature manifest.
+// It supports the legacy cosign format (PEM certificate in the
+// dev.sigstore.cosign/certificate layer annotation) and Sigstore bundles
+// (certificate inside the bundle blob's verificationMaterial), as produced
+// by cosign v3.
+func (c *Client) extractSignatureInfo(ref name.Reference, digest string) (*SignatureInfo, error) {
+	repo := ref.Context()
+	manifestRef, err := name.NewDigest(fmt.Sprintf("%s@%s", repo.String(), digest))
+	if err != nil {
+		return nil, fmt.Errorf("invalid manifest reference: %w", err)
+	}
+
+	desc, err := remote.Get(manifestRef, remote.WithAuthFromKeychain(c.keychain))
+	if err != nil {
+		return nil, fmt.Errorf("failed to fetch signature manifest: %w", err)
+	}
+
+	// Parse manifest to get layers/annotations
+	var manifestData struct {
+		Layers []struct {
+			MediaType   string            `json:"mediaType"`
+			Digest      string            `json:"digest"`
+			Annotations map[string]string `json:"annotations"`
+		} `json:"layers"`
+	}
+	if err := json.Unmarshal(desc.Manifest, &manifestData); err != nil {
+		return nil, fmt.Errorf("failed to parse signature manifest: %w", err)
+	}
+
+	var cert *x509.Certificate
+	for _, layer := range manifestData.Layers {
+		// Legacy cosign format: PEM certificate in a layer annotation
+		if certPEM, ok := layer.Annotations["dev.sigstore.cosign/certificate"]; ok {
+			block, _ := pem.Decode([]byte(certPEM))
+			if block == nil {
+				return nil, fmt.Errorf("failed to decode PEM certificate")
+			}
+			cert, err = x509.ParseCertificate(block.Bytes)
+			if err != nil {
+				return nil, fmt.Errorf("failed to parse certificate: %w", err)
+			}
+			break
+		}
+
+		// Sigstore bundle format: certificate inside the bundle blob
+		if containsAny(layer.MediaType, "sigstore.bundle") {
+			blobRef, err := name.NewDigest(fmt.Sprintf("%s@%s", repo.String(), layer.Digest))
+			if err != nil {
+				return nil, fmt.Errorf("invalid bundle blob reference: %w", err)
+			}
+			blob, err := remote.Layer(blobRef, remote.WithAuthFromKeychain(c.keychain))
+			if err != nil {
+				return nil, fmt.Errorf("failed to fetch sigstore bundle: %w", err)
+			}
+			reader, err := blob.Compressed()
+			if err != nil {
+				return nil, fmt.Errorf("failed to read sigstore bundle: %w", err)
+			}
+			data, err := io.ReadAll(io.LimitReader(reader, maxSigstoreBundleSize))
+			_ = reader.Close() // read-only stream; a close error cannot affect the data already read
+			if err != nil {
+				return nil, fmt.Errorf("failed to read sigstore bundle: %w", err)
+			}
+			cert, err = parseBundleCertificate(data)
+			if err != nil {
+				return nil, err
+			}
+			break
+		}
+	}
+
+	if cert == nil {
+		logVerbose("No signing certificate found in signature manifest %s", truncateDigest(digest))
 		return nil, nil
 	}
 
-	logVerbose("Extracted signature info: identity=%s, issuer=%s", info.Identity, info.Issuer)
+	info := signatureInfoFromCert(cert)
+	if info != nil {
+		logVerbose("Extracted signature info: identity=%s, issuer=%s", info.Identity, info.Issuer)
+	}
 	return info, nil
 }
 
@@ -1620,6 +1710,10 @@ func classifyArtifactType(artifactType string, annotations map[string]string) st
 	predType := getPredicateType(annotations)
 	if predType != "" {
 		logVerbose("Checking predicate type annotation: %s", predType)
+		if strings.HasPrefix(predType, cosignSignPredicateTypePrefix) {
+			logVerbose("Classified artifact as 'signature' based on cosign sign predicate-type annotation")
+			return "signature"
+		}
 		if containsAny(predType, "vex", "openvex") {
 			logVerbose("Classified artifact as 'vex' based on predicate-type annotation")
 			return "vex"
