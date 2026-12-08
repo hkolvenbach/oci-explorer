@@ -1,0 +1,28 @@
+name: Badge Warm-up
+
+# Keeps the README supply chain score badge warm. The badge score lives in an
+# in-memory cache (10 min fresh, 24h stale-while-revalidate) that is lost on
+# Fly machine restarts; this re-primes it so GitHub's camo proxy never hits a
+# cold computation. Fails loudly if the badge does not recover. Not a
+# required check.
+on:
+  schedule:
+    - cron: '17 */4 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  warm:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Warm supply chain score badge
+        uses: ./.github/actions/warm-badge
+        with:
+          image: ghcr.io/${{ github.repository }}:latest

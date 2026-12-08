@@ -858,24 +858,72 @@ Host: localhost:8080
 ```http
 HTTP/1.1 200 OK
 Content-Type: image/svg+xml
-Cache-Control: public, max-age=86400
+Cache-Control: public, max-age=300
+X-Badge-State: fresh
 ```
 
 Returns an SVG badge image. Embed in Markdown:
 
 ```markdown
-![supply chain score](https://ociexplorer.dev/badge/score.svg?image=ghcr.io/hkolvenbach/oci-explorer:latest)
+![supply chain score](https://ociexplorer.dev/badge/score.svg?image=ghcr.io/hkolvenbach/oci-explorer:latest&v=3)
 ```
 
-#### Response (Error)
+The `v` parameter is ignored by the server; bump it to force GitHub's camo proxy to fetch a new copy.
 
-Missing `image` parameter or unreachable image returns a gray error badge (never a broken image or HTTP error):
+#### Response (Pending)
+
+If nothing is cached for the image and the score is not ready within 3 seconds, a gray `scanning...` badge is returned while the computation continues in the background. The next request after it completes gets the real score.
 
 ```http
 HTTP/1.1 200 OK
 Content-Type: image/svg+xml
 Cache-Control: no-cache
+X-Badge-State: pending
 ```
+
+#### Response (Error)
+
+Missing or invalid `image` parameter or unreachable image returns a gray error badge (never a broken image or HTTP error). A failure is remembered in memory for at most 1 minute and is never persisted:
+
+```http
+HTTP/1.1 200 OK
+Content-Type: image/svg+xml
+Cache-Control: no-cache
+X-Badge-State: error
+```
+
+#### Caching
+
+GitHub serves README images through its camo proxy, which gives up after about 4 seconds. A full score computation (resolve tag, fetch manifest and config, discover referrers) can take longer, so badge scores are cached. `/badge/score.svg` and `/badge/score.json` share the same cache entry and never disagree.
+
+| What | Where | Lifetime |
+|------|-------|----------|
+| Tag to digest resolution | Memory (bounded LRU, 1000 entries) | 5 minutes (tags are mutable) |
+| Score per `repo@digest` | Memory (bounded LRU, 1000 entries) and, when `CACHE_S3_BUCKET` is set, S3 key `badge/<repo>@<digest>` | Never expires (S3 TTL 100 years, effectively no expiry); revalidated when older than 10 minutes |
+| Failure (e.g. image not found) | Memory only (bounded LRU) | 1 minute |
+
+**Why the score is not cached forever by digest.** Manifest, config and layers are immutable for a digest, but the score's only inputs are its referrers (signatures, attestations, SBOMs, VEX), and those can be attached to an existing digest at any time, for example a VEX document published weeks after the image. So cached scores are always served immediately, and an entry older than 10 minutes triggers a background re-check of the referrers and score. The cached entry is replaced only if the re-check succeeds and is newer than what is cached; errors and timeouts never overwrite a good score. Pending and error badges are never stored in S3.
+
+**Request flow:**
+
+1. Resolve the tag to a digest (memoized for 5 minutes). If the memo has expired and re-resolving takes longer than 3 seconds, the previous digest's score is served.
+2. Serve the score for `repo@digest` from memory, or from S3 after a restart (`X-Badge-State: fresh`, `stale` or `stored`). If it is older than 10 minutes, start a background revalidation.
+3. Otherwise compute it, waiting at most 3 seconds (`computed`). If it is not done by then, return the pending badge (`pending`); the computation continues in the background with its own 2-minute timeout.
+
+Background work is deduplicated per image (singleflight) and limited to 16 concurrent computations; above that limit, new images get the pending badge until capacity frees up. S3 reads and writes each time out after 1 second; a slow S3 is treated as a cache miss.
+
+| `X-Badge-State` | Meaning | `Cache-Control` |
+|-----------------|---------|-----------------|
+| `fresh` | Cached, less than 10 minutes old | `public, max-age=300` |
+| `stale` | Cached, older than 10 minutes; background revalidation started | `public, max-age=300` |
+| `stored` | Loaded from the S3 cache (e.g. after a restart) | `public, max-age=300` |
+| `computed` | Computed within the 3 second budget | `public, max-age=300` |
+| `pending` | Not ready yet; computation continues in background | `no-cache` |
+| `error` | Invalid reference or image not found | `no-cache` |
+
+The 5-minute `max-age` lets browsers and GitHub's camo proxy pick up a new release's score within minutes.
+
+**Warm-up.** After each Fly.io deploy, the release workflow (`.github/workflows/release.yml`, `deploy-fly` job) requests the badge for `ghcr.io/hkolvenbach/oci-explorer:latest` until it returns a real score (up to 12 attempts, 10 seconds apart) and then checks that a second, cached request completes in under 2 seconds. The scheduled `.github/workflows/badge-warm.yml` workflow runs the same check every 4 hours (`17 */4 * * *`) and on manual dispatch, and fails loudly if the badge does not recover. Both use the composite action `.github/actions/warm-badge`.
 
 ---
 
@@ -901,7 +949,8 @@ Host: localhost:8080
 ```http
 HTTP/1.1 200 OK
 Content-Type: application/json
-Cache-Control: public, max-age=86400
+Cache-Control: public, max-age=300
+X-Badge-State: fresh
 
 {
   "schemaVersion": 1,
@@ -927,7 +976,9 @@ Embed via shields.io (supports style overrides like `&style=for-the-badge`):
 | `message` | string | Letter grade |
 | `color` | string | Hex color without `#` prefix |
 | `logoSvg` | string | OCI Explorer icon as inline SVG |
-| `isError` | boolean | Present and `true` on error responses |
+| `isError` | boolean | Present and `true` on error and pending responses |
+
+Caching is identical to `/badge/score.svg` (same cache entry, same `Cache-Control` and `X-Badge-State` values); see [Caching](#caching). While pending, the response is `{"message": "scanning...", "color": "gray", "isError": true}` with `Cache-Control: no-cache`.
 
 #### Response (Error)
 

@@ -512,6 +512,16 @@ paths:
       description: |
         Self-rendered shields.io flat-style SVG badge with the OCI Explorer icon
         and letter grade. Returns a valid SVG on success or a gray error badge on failure.
+        **Caching.** Scores are cached per `repo@digest` in memory (bounded LRU)
+        and, when the S3 cache is enabled, under `badge/<repo>@<digest>` with no
+        expiry. The tag-to-digest resolution is remembered for 5 minutes, so a
+        new tag is visible within about 5 minutes. Cached scores are always
+        served immediately and revalidated in the background when older than
+        10 minutes, because referrers (signatures, attestations, SBOMs, VEX) can
+        be attached to a digest after it was pushed. With nothing cached, the
+        request waits up to 3 seconds and otherwise returns a gray `scanning...`
+        pending badge (`no-cache`) while the computation continues.
+        `score.svg` and `score.json` share the same cache entry.
       operationId: getBadgeSVG
       tags:
         - Badges
@@ -530,7 +540,17 @@ paths:
             Cache-Control:
               schema:
                 type: string
-              description: "`public, max-age=86400` on success, `no-cache` on error"
+              description: "`public, max-age=300` for a real score; `no-cache` for pending and error badges"
+            X-Badge-State:
+              schema:
+                type: string
+                enum: [fresh, stale, stored, computed, pending, error]
+              description: |
+                How the score was obtained: `fresh` (cached, < 10 min old), `stale`
+                (cached, background revalidation started), `stored` (loaded from
+                the S3 cache), `computed` (computed within the 3s budget),
+                `pending` (not ready yet; computation continues in background),
+                `error` (invalid reference or image not found).
           content:
             image/svg+xml:
               schema:
@@ -545,6 +565,9 @@ paths:
       description: |
         Returns a shields.io endpoint badge JSON response. Embed via:
         `https://img.shields.io/endpoint?url=https://ociexplorer.dev/badge/score.json?image=...`
+
+        Caching behaves exactly like `/badge/score.svg` (shared cache entry);
+        the pending response has `message: "scanning..."` and `isError: true`.
       operationId: getBadgeJSON
       tags:
         - Badges
@@ -563,7 +586,17 @@ paths:
             Cache-Control:
               schema:
                 type: string
-              description: "`public, max-age=86400` on success, `no-cache` on error"
+              description: "`public, max-age=300` for a real score; `no-cache` for pending and error badges"
+            X-Badge-State:
+              schema:
+                type: string
+                enum: [fresh, stale, stored, computed, pending, error]
+              description: |
+                How the score was obtained: `fresh` (cached, < 10 min old), `stale`
+                (cached, background revalidation started), `stored` (loaded from
+                the S3 cache), `computed` (computed within the 3s budget),
+                `pending` (not ready yet; computation continues in background),
+                `error` (invalid reference or image not found).
           content:
             application/json:
               schema:
