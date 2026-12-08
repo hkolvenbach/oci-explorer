@@ -2,7 +2,7 @@
 
 Visualize OCI container image structures including layers, manifests, referrers, SBOMs, attestations, and other supply chain artifacts. Built with Go and Svelte.
 
-![OCI Image Explorer](https://img.shields.io/badge/OCI-1.1-blue) ![Go](https://img.shields.io/badge/Go-1.27+-00ADD8) ![Svelte](https://img.shields.io/badge/Svelte-5-FF3E00) ![Trivy](https://img.shields.io/badge/Trivy-0.69+-1904DA) ![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg) ![supply chain score](https://ociexplorer.dev/badge/score.svg?image=ghcr.io/hkolvenbach/oci-explorer:latest&v=3)
+![OCI Image Explorer](https://img.shields.io/badge/OCI-1.1-blue) ![Go](https://img.shields.io/badge/Go-1.27+-00ADD8) ![Svelte](https://img.shields.io/badge/Svelte-5-FF3E00) ![Trivy](https://img.shields.io/badge/Trivy-0.77+-1904DA) ![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg) ![supply chain score](https://ociexplorer.dev/badge/score.svg?image=ghcr.io/hkolvenbach/oci-explorer:latest&v=3)
 
 ---
 
@@ -399,7 +399,7 @@ All release artifacts are signed and attested for end-to-end supply chain verifi
 | Docker image | Embedded SBOM (BuildKit) |
 | Docker image | OpenVEX attestation (govulncheck-based) |
 | Release binaries | GitHub Artifact Attestation (SLSA provenance) |
-| Runtime base | `gcr.io/distroless/static-debian12` (zero CVEs, no shell) |
+| Runtime base | `gcr.io/distroless/static-debian13` (pinned by digest) (zero CVEs, no shell) |
 
 ### Verify image signature
 
