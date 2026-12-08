@@ -289,7 +289,10 @@ jobs:
           jq -e '.["@context"] and .statements' extracted-vex.json > /dev/null
           echo "VEX document has valid OpenVEX structure (context + statements present)"
 
-          echo "=== 6. Validate VEX has specific CVE statements (not just NOASSERTION) ==="
+          echo "=== 6. Validate VEX statements ==="
+          # generate-vex verifies that govulncheck and Trivy actually scanned
+          # the image, so a NOASSERTION-only document means a clean image
+          # (no vulnerabilities to make statements about), not a failure.
           STMT_COUNT=$(jq '.statements | length' extracted-vex.json)
           NOASSERTION_COUNT=$(jq '[.statements[] | select(.vulnerability.name == "NOASSERTION")] | length' extracted-vex.json)
           echo "Total statements: $STMT_COUNT, NOASSERTION: $NOASSERTION_COUNT"
@@ -298,10 +301,10 @@ jobs:
             exit 1
           fi
           if [ "$STMT_COUNT" -eq "$NOASSERTION_COUNT" ]; then
-            echo "::error::VEX document only contains NOASSERTION statements — CVE-specific statements are missing"
-            exit 1
+            echo "::notice::No known vulnerabilities: VEX document contains only the NOASSERTION placeholder"
+          else
+            echo "VEX document has $((STMT_COUNT - NOASSERTION_COUNT)) CVE-specific statements"
           fi
-          echo "VEX document has $STMT_COUNT specific CVE statements"
 
           echo "=== 7. Trivy: scan with VEX from OCI attestation ==="
           trivy image --vex oci --format table --scanners vuln "${IMAGE}@${INDEX_DIGEST}"

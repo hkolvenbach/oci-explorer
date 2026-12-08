@@ -21,9 +21,9 @@ inputs:
   bundled-image:
     description: >
       Optional full image reference (image@digest) to scan with Trivy for CVEs
-      in bundled third-party binaries. When set, the action errors out if no
-      VEX statements are produced; when unset, an empty result is allowed and
-      a NOASSERTION placeholder statement is written instead.
+      in bundled third-party binaries. When set, the action errors out if the
+      Trivy scan does not cover the app and bundled Trivy binaries. With no
+      findings at all, a NOASSERTION placeholder statement is written.
     required: false
     default: ''
   govulncheck-version:
@@ -104,10 +104,30 @@ runs:
         for cve in $NOT_CALLED_CVES; do echo "  - $cve"; done
 
         BUNDLED_BINARY_CVES=""
+        TRIVY_SCANNED=false
+        # Paths of the Go binaries inside the image (see Dockerfile), as
+        # Trivy reports them in .Results[].Target.
+        APP_BINARY_TARGET="app/oci-explorer"
+        BUNDLED_TRIVY_TARGET="usr/local/bin/trivy"
         if [ -n "${BUNDLED_IMAGE:-}" ]; then
           echo "=== Trivy scan of bundled binaries ($BUNDLED_IMAGE) ==="
-          TRIVY_CVES=$(trivy image --quiet --format json --scanners vuln "$BUNDLED_IMAGE" \
-            | jq -r '.Results[] | select(.Target != "usr/local/bin/oci-explorer") | .Vulnerabilities[]? | .VulnerabilityID' \
+          trivy image --quiet --format json --scanners vuln "$BUNDLED_IMAGE" > trivy-bundled.json
+
+          # Prove the scan actually analysed the image instead of inferring
+          # success from findings: both Go binaries must appear as scan
+          # targets. A clean image legitimately yields zero findings.
+          for TARGET in "$APP_BINARY_TARGET" "$BUNDLED_TRIVY_TARGET"; do
+            if ! jq -e --arg t "$TARGET" '[.Results[]?.Target] | index($t) != null' trivy-bundled.json > /dev/null; then
+              echo "::error::Trivy did not report target '$TARGET' for $BUNDLED_IMAGE; targets were: $(jq -c '[.Results[]?.Target]' trivy-bundled.json)"
+              exit 1
+            fi
+          done
+          TRIVY_SCANNED=true
+
+          # Our own binary is covered by govulncheck; everything else in the
+          # image is a bundled third-party binary.
+          TRIVY_CVES=$(jq -r --arg app "$APP_BINARY_TARGET" \
+            '.Results[] | select(.Target != $app) | .Vulnerabilities[]? | .VulnerabilityID' trivy-bundled.json \
             | sort -u)
           GOVULNCHECK_CVES=$(echo "$CALLED_CVES $NOT_CALLED_CVES" | tr ' ' '\n' | sort -u)
           BUNDLED_BINARY_CVES=$(comm -23 <(echo "$TRIVY_CVES") <(echo "$GOVULNCHECK_CVES"))
@@ -164,15 +184,21 @@ runs:
         done
 
         if [ "$first" = true ]; then
-          if [ -n "${BUNDLED_IMAGE:-}" ]; then
-            echo "::error::No VEX statements produced — govulncheck and Trivy both returned empty results, indicating a scanner failure"
+          # No findings. govulncheck's exit code was checked above, and in
+          # release mode the Trivy scan was verified to cover both binaries,
+          # so this is a genuinely clean image, not a scanner failure. Write
+          # a placeholder statement so a VEX document is still published.
+          if [ -n "${BUNDLED_IMAGE:-}" ] && [ "$TRIVY_SCANNED" != true ]; then
+            echo "::error::Trivy scan of $BUNDLED_IMAGE was not verified; refusing to publish an empty VEX document"
             exit 1
           fi
-          # Preview mode (no bundled-image): write a clean placeholder so
-          # downstream steps still have a valid VEX document.
+          NOTE="govulncheck found no reachable or imported vulnerabilities"
+          if [ "$TRIVY_SCANNED" = true ]; then
+            NOTE="$NOTE, and Trivy found no vulnerabilities in bundled binaries"
+          fi
           vexctl create --author="$AUTHOR" --file="$OUTPUT_FILE" -p "$PRODUCT" \
             -v "NOASSERTION" -s not_affected -j vulnerable_code_not_in_execute_path \
-            --impact-statement "govulncheck found no reachable or imported vulnerabilities"
+            --impact-statement "$NOTE"
         fi
 
         STMT_COUNT=$(jq '.statements | length' "$OUTPUT_FILE")
