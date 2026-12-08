@@ -1,0 +1,97 @@
+name: Warm supply chain score badge
+description: >-
+  Request the badge until the server returns a real score (not the pending or
+  error badge), then assert that a cached request is fast enough for GitHub's
+  camo image proxy (~4s timeout).
+
+inputs:
+  image:
+    description: 'Image reference to warm, e.g. ghcr.io/owner/repo:latest'
+    required: true
+  base-url:
+    description: 'Base URL of the OCI Explorer deployment'
+    required: false
+    default: 'https://ociexplorer.dev'
+  attempts:
+    description: 'Maximum number of attempts before failing'
+    required: false
+    default: '12'
+  interval:
+    description: 'Seconds to wait between attempts'
+    required: false
+    default: '10'
+  max-cached-seconds:
+    description: 'Maximum allowed duration of the cached (second) request'
+    required: false
+    default: '2'
+
+runs:
+  using: composite
+  steps:
+    - name: Warm badge
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+        BASE_URL: ${{ inputs.base-url }}
+        ATTEMPTS: ${{ inputs.attempts }}
+        INTERVAL: ${{ inputs.interval }}
+        MAX_CACHED_SECONDS: ${{ inputs.max-cached-seconds }}
+      run: |
+        set -euo pipefail
+        url="${BASE_URL}/badge/score.svg?image=${IMAGE}"
+        headers="$(mktemp)"
+        body="$(mktemp)"
+
+        # fetch writes "<http_code> <content_type> <time_total>" to stdout.
+        fetch() {
+          curl -sS --max-time 30 -D "$headers" -o "$body" \
+            -w '%{http_code} %{content_type} %{time_total}' "$url"
+        }
+
+        # badge_state prints the X-Badge-State header value (empty if absent).
+        badge_state() {
+          { grep -i '^x-badge-state:' "$headers" || true; } | tr -d '\r' | awk '{print $2}'
+        }
+
+        warmed=false
+        for attempt in $(seq 1 "$ATTEMPTS"); do
+          rc=0
+          out="$(fetch)" || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            echo "attempt ${attempt}/${ATTEMPTS}: curl failed with exit code ${rc}"
+          else
+            read -r code ctype secs <<<"$out"
+            state="$(badge_state)"
+            echo "attempt ${attempt}/${ATTEMPTS}: HTTP ${code} ${ctype} state=${state:-none} ${secs}s"
+            case "$state" in
+              fresh|stale|stored|computed)
+                if [ "$code" = "200" ] && [ "$ctype" = "image/svg+xml" ] && grep -q '<svg' "$body"; then
+                  warmed=true
+                  break
+                fi
+                ;;
+            esac
+          fi
+          if [ "$attempt" -lt "$ATTEMPTS" ]; then
+            sleep "$INTERVAL"
+          fi
+        done
+
+        if [ "$warmed" != true ]; then
+          echo "::error::Badge for ${IMAGE} did not return a real score after ${ATTEMPTS} attempts"
+          cat "$body"
+          exit 1
+        fi
+
+        out="$(fetch)"
+        read -r code ctype secs <<<"$out"
+        state="$(badge_state)"
+        echo "cached request: HTTP ${code} ${ctype} state=${state:-none} ${secs}s"
+        if [ "$code" != "200" ] || [ "$ctype" != "image/svg+xml" ]; then
+          echo "::error::Cached badge request returned HTTP ${code} ${ctype}"
+          exit 1
+        fi
+        if ! awk -v s="$secs" -v max="$MAX_CACHED_SECONDS" 'BEGIN { exit !(s < max) }'; then
+          echo "::error::Cached badge request took ${secs}s (limit ${MAX_CACHED_SECONDS}s)"
+          exit 1
+        fi

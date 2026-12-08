@@ -166,7 +166,9 @@ func main() {
 			log.Fatalf("Failed to initialize cache: %v", err)
 		}
 		slog.Info("response cache enabled", "bucket", bucket)
+		badgeScores.store = cacheStore
 	}
+	defer badgeScores.Close()
 
 	// Initialize Trivy DB S3 cache if response cache is enabled.
 	// Starts in background so the HTTP server is available immediately —
@@ -355,7 +357,7 @@ func handleInspect(w http.ResponseWriter, r *http.Request) {
 	slog.Info("inspect", "image", imageRef)
 	slog.Debug("inspect", "image", imageRef, "remote_addr", r.RemoteAddr)
 
-	ir, err := inspectImage(r, imageRef)
+	ir, err := inspectImage(r.Context(), imageRef)
 	if err != nil {
 		slog.Error("inspect failed", "image", imageRef, "error", err)
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -551,11 +553,11 @@ type inspectResult struct {
 // (manifest, config, layers — immutable for a digest) and always fetches
 // referrers fresh from the registry since they can be attached after the
 // image is pushed.
-func inspectImage(r *http.Request, imageRef string) (*inspectResult, error) {
+func inspectImage(ctx context.Context, imageRef string) (*inspectResult, error) {
 	if cacheStore != nil {
 		digest, err := registry.ResolveDigest(imageRef)
 		if err == nil {
-			result, err := cacheStore.GetOrCompute(r.Context(), "inspect/"+digest, inspectCacheTTL, func() ([]byte, error) {
+			result, err := cacheStore.GetOrCompute(ctx, "inspect/"+digest, inspectCacheTTL, func() ([]byte, error) {
 				client := registry.NewClient()
 				info, err := client.InspectImage(imageRef)
 				if err != nil {
@@ -590,59 +592,59 @@ func inspectImage(r *http.Request, imageRef string) (*inspectResult, error) {
 	return &inspectResult{Info: info}, nil
 }
 
-func computeScoreForImage(r *http.Request, imageRef string) (*score.Result, error) {
-	ir, err := inspectImage(r, imageRef)
+// computeBadgeScore inspects an image and computes its supply chain score.
+// It is the compute function behind badgeScores.
+func computeBadgeScore(ctx context.Context, imageRef string) (score.Result, error) {
+	ir, err := inspectImage(ctx, imageRef)
 	if err != nil {
-		return nil, err
+		return score.Result{}, err
 	}
-	sr := score.Compute(ir.Info.Referrers, ir.Info.Manifest, ir.Info.Config)
-	return &sr, nil
+	return score.Compute(ir.Info.Referrers, ir.Info.Manifest, ir.Info.Config), nil
+}
+
+// resolveBadgeDigest resolves a (possibly mutable) image reference to its digest.
+func resolveBadgeDigest(ctx context.Context, imageRef string) (string, error) {
+	return registry.ResolveDigestContext(ctx, imageRef)
+}
+
+// badgeScores caches badge scores so README badges render within GitHub
+// camo's ~4s proxy timeout. Its S3 store is attached in main when the
+// response cache is enabled.
+var badgeScores = newBadgeCache(computeBadgeScore, resolveBadgeDigest, time.Now)
+
+// writeBadge looks up the badge score and writes it using the given renderers.
+func writeBadge(w http.ResponseWriter, r *http.Request, contentType string, render func(score.Result) []byte, renderError func(string) []byte) {
+	w.Header().Set("Content-Type", contentType)
+	imageRef := r.URL.Query().Get("image")
+	if imageRef == "" {
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("X-Badge-State", string(badgeError))
+		writeBytes(w, renderError("error"))
+		return
+	}
+
+	result, state, err := badgeScores.Get(r.Context(), imageRef)
+	w.Header().Set("X-Badge-State", string(state))
+	switch {
+	case err != nil:
+		slog.Warn("badge score failed", "image", imageRef, "error", err)
+		w.Header().Set("Cache-Control", "no-cache")
+		writeBytes(w, renderError("not found"))
+	case state == badgePending:
+		w.Header().Set("Cache-Control", "no-cache")
+		writeBytes(w, renderError("scanning..."))
+	default:
+		w.Header().Set("Cache-Control", badgeCacheControl)
+		writeBytes(w, render(result))
+	}
 }
 
 func handleBadgeSVG(w http.ResponseWriter, r *http.Request) {
-	imageRef := r.URL.Query().Get("image")
-	if imageRef == "" {
-		w.Header().Set("Content-Type", "image/svg+xml")
-		w.Header().Set("Cache-Control", "no-cache")
-		writeBytes(w, badge.RenderErrorSVG("error"))
-		return
-	}
-
-	result, err := computeScoreForImage(r, imageRef)
-	if err != nil {
-		slog.Warn("badge score failed", "image", imageRef, "error", err)
-		w.Header().Set("Content-Type", "image/svg+xml")
-		w.Header().Set("Cache-Control", "no-cache")
-		writeBytes(w, badge.RenderErrorSVG("not found"))
-		return
-	}
-
-	w.Header().Set("Content-Type", "image/svg+xml")
-	w.Header().Set("Cache-Control", "public, max-age=86400")
-	writeBytes(w, badge.RenderSVG(*result))
+	writeBadge(w, r, "image/svg+xml", badge.RenderSVG, badge.RenderErrorSVG)
 }
 
 func handleBadgeJSON(w http.ResponseWriter, r *http.Request) {
-	imageRef := r.URL.Query().Get("image")
-	if imageRef == "" {
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Cache-Control", "no-cache")
-		writeBytes(w, badge.RenderErrorJSON("error"))
-		return
-	}
-
-	result, err := computeScoreForImage(r, imageRef)
-	if err != nil {
-		slog.Warn("badge score failed", "image", imageRef, "error", err)
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Cache-Control", "no-cache")
-		writeBytes(w, badge.RenderErrorJSON("not found"))
-		return
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "public, max-age=86400")
-	writeBytes(w, badge.RenderJSON(*result))
+	writeBadge(w, r, "application/json", badge.RenderJSON, badge.RenderErrorJSON)
 }
 
 // trivyScanOpts returns scanner options that use the managed Trivy DB cache

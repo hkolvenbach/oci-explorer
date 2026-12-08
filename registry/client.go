@@ -225,6 +225,12 @@ func NewClient() *Client {
 // For digest references (image@sha256:...), returns the digest without any HTTP call.
 // For tag references, makes a single HEAD request (falling back to GET if HEAD fails).
 func ResolveDigest(imageRef string) (string, error) {
+	return ResolveDigestContext(context.Background(), imageRef)
+}
+
+// ResolveDigestContext is ResolveDigest with a context that bounds and
+// cancels the registry requests.
+func ResolveDigestContext(ctx context.Context, imageRef string) (string, error) {
 	ref, err := name.ParseReference(imageRef)
 	if err != nil {
 		return "", fmt.Errorf("invalid image reference: %w", err)
@@ -236,11 +242,11 @@ func ResolveDigest(imageRef string) (string, error) {
 	}
 	// Tag references: HEAD to resolve
 	logVerbose("ResolveDigest: resolving tag %s via HEAD request", imageRef)
-	desc, err := remote.Head(ref, remote.WithAuthFromKeychain(defaultKeychain))
+	desc, err := remote.Head(ref, remote.WithAuthFromKeychain(defaultKeychain), remote.WithContext(ctx))
 	if err != nil {
 		// Fallback: some registries don't support HEAD reliably
 		logVerbose("ResolveDigest: HEAD failed (%v), falling back to GET", err)
-		descFull, err2 := remote.Get(ref, remote.WithAuthFromKeychain(defaultKeychain))
+		descFull, err2 := remote.Get(ref, remote.WithAuthFromKeychain(defaultKeychain), remote.WithContext(ctx))
 		if err2 != nil {
 			return "", fmt.Errorf("failed to resolve digest: %w", err)
 		}

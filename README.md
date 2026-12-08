@@ -2,7 +2,7 @@
 
 Visualize OCI container image structures including layers, manifests, referrers, SBOMs, attestations, and other supply chain artifacts. Built with Go and Svelte.
 
-![OCI Image Explorer](https://img.shields.io/badge/OCI-1.1-blue) ![Go](https://img.shields.io/badge/Go-1.27+-00ADD8) ![Svelte](https://img.shields.io/badge/Svelte-5-FF3E00) ![Trivy](https://img.shields.io/badge/Trivy-0.69+-1904DA) ![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg) ![supply chain score](https://ociexplorer.dev/badge/score.svg?image=ghcr.io/hkolvenbach/oci-explorer:latest&v=2)
+![OCI Image Explorer](https://img.shields.io/badge/OCI-1.1-blue) ![Go](https://img.shields.io/badge/Go-1.27+-00ADD8) ![Svelte](https://img.shields.io/badge/Svelte-5-FF3E00) ![Trivy](https://img.shields.io/badge/Trivy-0.69+-1904DA) ![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg) ![supply chain score](https://ociexplorer.dev/badge/score.svg?image=ghcr.io/hkolvenbach/oci-explorer:latest&v=3)
 
 ---
 
@@ -14,7 +14,7 @@ Visualize OCI container image structures including layers, manifests, referrers,
 
 ### Add a supply chain score badge to your repo
 
-Does your project publish a container image? Add a badge like this one &rarr; ![supply chain score](https://ociexplorer.dev/badge/score.svg?image=ghcr.io/hkolvenbach/oci-explorer:latest&v=2) &larr; to show its supply chain security score.
+Does your project publish a container image? Add a badge like this one &rarr; ![supply chain score](https://ociexplorer.dev/badge/score.svg?image=ghcr.io/hkolvenbach/oci-explorer:latest&v=3) &larr; to show its supply chain security score.
 
 Just drop this into your README and replace the image reference:
 
@@ -27,6 +27,8 @@ The badge scores your image on signatures, SBOMs, attestations, VEX documents, a
 ```markdown
 ![supply chain score](https://img.shields.io/endpoint?url=https://ociexplorer.dev/badge/score.json?image=YOUR_IMAGE:TAG)
 ```
+
+Badges for a newly pushed tag show up within about 5 minutes; signatures, attestations and VEX attached later are reflected within about 10 minutes of the next view. The first view of an image that has never been scored may briefly show a gray `scanning...` badge. See [Badge caching](#badge-caching) for details.
 
 ---
 
@@ -53,7 +55,7 @@ The badge scores your image on signatures, SBOMs, attestations, VEX documents, a
 - **Matching Tags** - Discover which tags in a repository point to the same digest. For Docker Hub and GCR/Artifact Registry, shows all aliases (e.g., `alpine:latest` → also `3.23.3`, `3.23`, `3`) with the current tag highlighted. Unsupported registries show an explanatory note.
 - **Tag Listing** - Browse all tags for a repository with clickable navigation to inspect any tag.
 - **Supply Chain Security Score** - At-a-glance 0–10 score with animated ring and letter grade. Evaluates supply chain artifact presence: signatures, SBOMs, attestations, VEX documents, minimal base image characteristics (few layers, small size, non-root user, no shell entrypoint). Expandable detail panel shows each criterion with pass/fail status.
-- **Embeddable Badges** - Shields.io-compatible badge endpoints for embedding supply chain scores in GitHub READMEs and websites. Self-rendered SVG (`/badge/score.svg`) and shields.io endpoint JSON (`/badge/score.json`) with the OCI Explorer icon.
+- **Embeddable Badges** - Shields.io-compatible badge endpoints for embedding supply chain scores in GitHub READMEs and websites. Self-rendered SVG (`/badge/score.svg`) and shields.io endpoint JSON (`/badge/score.json`) with the OCI Explorer icon. Scores are cached per image digest and served immediately (well within GitHub's ~4s image proxy timeout), revalidated in the background when older than 10 minutes.
 - **Graph View** - Interactive directed graph with pan, zoom, and fit-to-view controls. Shows the full image structure: image index, platform manifests, configs, layers, and all referrer artifacts (SBOMs, VEX, attestations, signatures) with color-coded nodes and relationship edges.
 - **Copyable Digests** - Click any SHA-256 digest in the UI to copy the full value to the clipboard.
 - **Mobile Responsive** - Adaptive layout with stacked columns on small screens and side-by-side panels on desktop.
@@ -141,7 +143,7 @@ Supply chain score badges for embedding in READMEs and websites:
 
 ```markdown
 <!-- Self-rendered SVG (direct) -->
-![supply chain score](https://ociexplorer.dev/badge/score.svg?image=ghcr.io/hkolvenbach/oci-explorer:latest&v=2)
+![supply chain score](https://ociexplorer.dev/badge/score.svg?image=ghcr.io/hkolvenbach/oci-explorer:latest&v=3)
 
 <!-- Via shields.io (supports style overrides like ?style=for-the-badge) -->
 ![supply chain score](https://img.shields.io/endpoint?url=https://ociexplorer.dev/badge/score.json?image=ghcr.io/hkolvenbach/oci-explorer:latest)
@@ -286,11 +288,11 @@ Embeddable supply chain score badge as a self-rendered SVG. Returns a shields.io
 **Query Parameters:**
 - `image` (required) - Image reference (e.g., `alpine:latest`, `ghcr.io/org/repo:tag`)
 
-**Response:** `image/svg+xml` with `Cache-Control: public, max-age=86400`
+**Response:** `image/svg+xml` with `Cache-Control: public, max-age=300` (see [Badge caching](#badge-caching))
 
 **Embed in Markdown:**
 ```markdown
-![supply chain score](https://ociexplorer.dev/badge/score.svg?image=ghcr.io/hkolvenbach/oci-explorer:latest&v=2)
+![supply chain score](https://ociexplorer.dev/badge/score.svg?image=ghcr.io/hkolvenbach/oci-explorer:latest&v=3)
 ```
 
 ### GET /badge/score.json
@@ -317,6 +319,17 @@ Supply chain score as a [shields.io endpoint badge](https://shields.io/badges/en
 ```
 
 Both badge endpoints return a valid gray error badge (never a broken image) when the image parameter is missing or the image cannot be found.
+
+#### Badge caching
+
+GitHub serves README images through its camo proxy, which gives up after about 4 seconds. A full score computation (resolve tag, fetch manifest and config, discover referrers) can take longer, so badge scores are cached. `score.svg` and `score.json` share the same cache entry.
+
+- **Tag to digest**: tags are mutable, so the resolved digest is remembered for only 5 minutes. A new release is visible within about 5 minutes.
+- **Score per digest**: stored in memory (bounded LRU) and, when `CACHE_S3_BUCKET` is set, in the S3 cache under `badge/<repo>@<digest>`, so it survives restarts and redeploys. Entries never expire (the S3 TTL is set to 100 years, effectively no expiry).
+- **Revalidation**: a digest's score is not immutable. Its only inputs, the referrers (signatures, attestations, SBOMs, VEX), can be attached long after the push, for example VEX published weeks later. A cached score is always served immediately; if it is older than 10 minutes, it is re-checked in the background and replaced only if the new computation succeeds.
+- **First view**: with nothing cached, the request waits up to 3 seconds. If the score is not ready by then, a gray `scanning...` badge is returned with `Cache-Control: no-cache` while the computation finishes in the background.
+- **HTTP caching**: real scores use `Cache-Control: public, max-age=300`; pending and error badges use `no-cache`. The `X-Badge-State` response header reports `fresh`, `stale`, `stored`, `computed`, `pending` or `error`.
+- **Warm-up**: the release workflow primes the badge after each deploy, and the scheduled [`badge-warm.yml`](.github/workflows/badge-warm.yml) workflow re-checks it every 4 hours (both use the [`warm-badge`](.github/actions/warm-badge/action.yml) action).
 
 ## Usage Examples
 
@@ -452,6 +465,9 @@ oci-explorer/
 │   ├── screenshots/     # Browser screenshots for README
 │   ├── api.md           # API reference (served at /docs/)
 │   └── openapi.yaml     # OpenAPI specification (served at /api/openapi.yaml)
+├── .github/
+│   ├── actions/         # Composite actions (build-frontend, setup-trivy, warm-badge, ...)
+│   └── workflows/       # CI, release, scheduled badge warm-up
 ├── badge/               # Shields.io badge rendering (SVG + JSON)
 │   ├── badge.go         # RenderSVG, RenderJSON, error badge functions
 │   └── badge_test.go
@@ -477,6 +493,7 @@ oci-explorer/
 ├── Dockerfile           # Multi-stage container build (distroless)
 ├── fly.toml             # Fly.io deployment config
 ├── main.go              # HTTP server and handlers
+├── badge_cache.go       # Badge score cache (memory LRU + S3, stale-while-revalidate)
 ├── Makefile             # Build automation
 ├── HOSTED.md            # Hosted deployment guide (S3 cache, Fly.io)
 ├── DEVELOPER.md         # Developer guide
@@ -489,6 +506,7 @@ oci-explorer/
 ### Backend
 - [google/go-containerregistry](https://github.com/google/go-containerregistry) - OCI registry client
 - [gorilla/mux](https://github.com/gorilla/mux) - HTTP router
+- [hashicorp/golang-lru](https://github.com/hashicorp/golang-lru) - Bounded in-memory LRU for badge scores
 - [Trivy](https://github.com/aquasecurity/trivy) - Vulnerability scanner (Apache 2.0 license, bundled in Docker image)
 
 ### Frontend

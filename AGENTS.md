@@ -252,6 +252,8 @@ Run `make upgrade` regularly when adding features. It updates Go modules, npm pa
 - Every CI step should fail loudly on unexpected errors. Use `set -euo pipefail` at the top of multi-line run blocks
 - Validate outputs: if a step generates a file that downstream steps depend on, verify the file exists and has expected content before proceeding
 
+**Badge warm-up:** the README supply chain score badge is primed by the `.github/actions/warm-badge` composite action, used after `flyctl deploy` in `release.yml` and every 4 hours by `badge-warm.yml`. A red `badge-warm.yml` run means the live badge is not returning a real score (it is not a required check). See "Caching" under `/badge/score.svg` in `docs/api.md`.
+
 ### Testing
 
 - Write tests for new functionality

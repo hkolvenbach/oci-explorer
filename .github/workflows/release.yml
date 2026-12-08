@@ -324,3 +324,11 @@ jobs:
         run: flyctl deploy --image ghcr.io/${{ github.repository }}:${{ needs.version.outputs.version }}
         env:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+
+      # Compute and cache (memory + S3, per digest) the new release's badge
+      # score so the README badge, served through GitHub's camo proxy (~4s
+      # timeout), shows it immediately.
+      - name: Warm supply chain score badge
+        uses: ./.github/actions/warm-badge
+        with:
+          image: ghcr.io/${{ github.repository }}:latest
