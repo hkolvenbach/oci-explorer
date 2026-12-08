@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/asn1"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
@@ -1152,6 +1153,116 @@ func TestExtractSignatureInfoFromCertEmail(t *testing.T) {
 	}
 }
 
+// TestParseBundleCertificate tests extracting the Fulcio signing certificate
+// from Sigstore bundles and reading signer identity/issuer from it.
+func TestParseBundleCertificate(t *testing.T) {
+	// Real cosign v3 `cosign sign` bundle captured from
+	// index.docker.io/grepular/pdns-recursor-trimmed@sha256:3dbf7e59936568abe8562e3b2ce16aa5ab83a48b3f862c9e50369bece35033a6
+	// (referrer sha256:f63edac7e5330e09ed741ee561138d12d8b050b8b58a75610664913862f107a3).
+	realBundle, err := os.ReadFile(filepath.Join("testdata", "cosign_v3_sign_bundle.json"))
+	if err != nil {
+		t.Fatalf("Failed to read bundle fixture: %v", err)
+	}
+
+	// Synthetic Fulcio-like certificate for the v0.1/v0.2 x509CertificateChain layout.
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("Failed to generate key: %v", err)
+	}
+	issuerValue, err := asn1.Marshal("https://token.actions.githubusercontent.com")
+	if err != nil {
+		t.Fatalf("Failed to marshal issuer: %v", err)
+	}
+	template := &x509.Certificate{
+		SerialNumber:   big.NewInt(1),
+		NotBefore:      time.Now().Add(-time.Hour),
+		NotAfter:       time.Now().Add(time.Hour),
+		EmailAddresses: []string{"signer@example.com"},
+		ExtraExtensions: []pkix.Extension{
+			{Id: asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 57264, 1, 8}, Value: issuerValue},
+		},
+	}
+	certDER, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("Failed to create certificate: %v", err)
+	}
+	chainBundle := fmt.Sprintf(`{"mediaType":"application/vnd.dev.sigstore.bundle+json;version=0.2",`+
+		`"verificationMaterial":{"x509CertificateChain":{"certificates":[{"rawBytes":%q}]}}}`,
+		base64.StdEncoding.EncodeToString(certDER))
+
+	tests := []struct {
+		name         string
+		bundle       string
+		wantErr      bool
+		wantInfo     bool
+		wantIdentity string
+		wantIssuer   string
+	}{
+		{
+			name:         "cosign v3 bundle with certificate (real fixture)",
+			bundle:       string(realBundle),
+			wantInfo:     true,
+			wantIdentity: "https://gitlab.com/grepular/pdns-recursor-trimmed//.gitlab-ci.yml@refs/heads/main",
+			wantIssuer:   "https://gitlab.com",
+		},
+		{
+			name:         "v0.2 bundle with x509CertificateChain",
+			bundle:       chainBundle,
+			wantInfo:     true,
+			wantIdentity: "signer@example.com",
+			wantIssuer:   "https://token.actions.githubusercontent.com",
+		},
+		{
+			name:   "key-based bundle without certificate",
+			bundle: `{"verificationMaterial":{"publicKey":{"hint":"abc"}}}`,
+		},
+		{
+			name:    "invalid JSON",
+			bundle:  `{not json`,
+			wantErr: true,
+		},
+		{
+			name:    "certificate bytes are not DER",
+			bundle:  `{"verificationMaterial":{"certificate":{"rawBytes":"aGVsbG8="}}}`,
+			wantErr: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cert, err := parseBundleCertificate([]byte(tt.bundle))
+			if tt.wantErr {
+				if err == nil {
+					t.Fatal("Expected error, got nil")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			if !tt.wantInfo {
+				if cert != nil {
+					t.Fatalf("Expected no certificate, got %v", cert.Subject)
+				}
+				return
+			}
+			if cert == nil {
+				t.Fatal("Expected a certificate, got nil")
+			}
+			info := signatureInfoFromCert(cert)
+			if info == nil {
+				t.Fatal("Expected signature info, got nil")
+			}
+			if info.Identity != tt.wantIdentity {
+				t.Errorf("Identity = %q, want %q", info.Identity, tt.wantIdentity)
+			}
+			if info.Issuer != tt.wantIssuer {
+				t.Errorf("Issuer = %q, want %q", info.Issuer, tt.wantIssuer)
+			}
+		})
+	}
+}
+
 // TestMissingCertificateReturnsNil tests that a missing cert returns nil gracefully
 func TestMissingCertificateReturnsNil(t *testing.T) {
 	// Simulate missing certificate - the function returns nil when no cert is found
@@ -1163,7 +1274,7 @@ func TestMissingCertificateReturnsNil(t *testing.T) {
 	// This confirms the nil-check path in extractSignatureInfo
 }
 
-// TestClassifyArtifactTypeVEX tests VEX artifact classification
+// TestClassifyArtifactTypeSigstoreBundle tests Sigstore bundle classification
 func TestClassifyArtifactTypeSigstoreBundle(t *testing.T) {
 	tests := []struct {
 		name         string
@@ -1187,6 +1298,34 @@ func TestClassifyArtifactTypeSigstoreBundle(t *testing.T) {
 				"dev.sigstore.bundle.content": "message-signature",
 			},
 			expected: "signature",
+		},
+		{
+			// cosign v3 `cosign sign` output (issue #281)
+			name:         "sigstore bundle with cosign sign predicate",
+			artifactType: "application/vnd.dev.sigstore.bundle.v0.3+json",
+			annotations: map[string]string{
+				"dev.sigstore.bundle.content":       "dsse-envelope",
+				"dev.sigstore.bundle.predicateType": "https://sigstore.dev/cosign/sign/v1",
+			},
+			expected: "signature",
+		},
+		{
+			name:         "sigstore bundle with OpenVEX predicate",
+			artifactType: "application/vnd.dev.sigstore.bundle.v0.3+json",
+			annotations: map[string]string{
+				"dev.sigstore.bundle.content":       "dsse-envelope",
+				"dev.sigstore.bundle.predicateType": "https://openvex.dev/ns",
+			},
+			expected: "vex",
+		},
+		{
+			name:         "sigstore bundle with unknown DSSE predicate (fallback to attestation)",
+			artifactType: "application/vnd.dev.sigstore.bundle.v0.3+json",
+			annotations: map[string]string{
+				"dev.sigstore.bundle.content":       "dsse-envelope",
+				"dev.sigstore.bundle.predicateType": "https://example.com/custom-predicate/v1",
+			},
+			expected: "attestation",
 		},
 		{
 			name:         "sigstore bundle with no predicate (fallback to attestation)",
@@ -1367,6 +1506,9 @@ const (
 	VEXViaCosignTag VEXDiscoveryMethod = "cosign-att-tag"
 	// VEXViaOCIReferrers — VEX discovered via OCI 1.1 Referrers API
 	VEXViaOCIReferrers VEXDiscoveryMethod = "oci-referrers-api"
+	// VEXViaReferrersTagSchema — discovered via the OCI referrers tag schema
+	// fallback (an index tagged sha256-<hex>) on registries without the Referrers API
+	VEXViaReferrersTagSchema VEXDiscoveryMethod = "oci-referrers-tag-schema"
 	// VEXViaBuildKit — VEX embedded in Docker BuildKit attestation manifest layers
 	VEXViaBuildKit VEXDiscoveryMethod = "buildkit-attestation"
 	// VEXNone — no VEX attached (tests graceful absence)

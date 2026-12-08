@@ -36,7 +36,7 @@ The badge scores your image on signatures, SBOMs, attestations, VEX documents, a
 - **Layer Inspection** - View every layer's digest, compressed size, media type, and annotations. Layers are listed in stack order matching the image filesystem.
 - **Configuration Details** - Full runtime configuration: architecture, OS, entrypoint, cmd, env vars, exposed ports, working directory, user, and labels. Build history traces each Dockerfile instruction that created a layer, including empty layers from `ENV` and `LABEL` commands.
 - **Referrers (OCI 1.1)** - Discover and inspect supply chain artifacts attached via the OCI Referrers API:
-  - **Signatures** (Notary, Cosign) with Sigstore certificate identity, OIDC issuer, and signature digest
+  - **Signatures** (Notary, Cosign — legacy `.sig` format and cosign v3 Sigstore bundles) with Sigstore certificate identity, OIDC issuer, and signature digest
   - **SBOMs** (CycloneDX, SPDX) with one-click download of the full SBOM document
   - **Attestations** (SLSA Provenance, In-Toto) with inline viewing of attestation payloads
   - **VEX** (OpenVEX) with parsed statements showing vulnerability status, justifications, and affected products
