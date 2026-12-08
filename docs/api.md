@@ -908,9 +908,11 @@ GitHub serves README images through its camo proxy, which gives up after about 4
 
 1. Resolve the tag to a digest (memoized for 5 minutes). If the memo has expired and re-resolving takes longer than 3 seconds, the previous digest's score is served.
 2. Serve the score for `repo@digest` from memory, or from S3 after a restart (`X-Badge-State: fresh`, `stale` or `stored`). If it is older than 10 minutes, start a background revalidation.
-3. Otherwise compute it, waiting at most 3 seconds (`computed`). If it is not done by then, return the pending badge (`pending`); the computation continues in the background with its own 2-minute timeout.
+3. Otherwise compute it, waiting at most 3 seconds (`computed`). If it is not done by then, return the pending badge (`pending`); the computation continues in the background.
 
-Background work is deduplicated per image (singleflight) and limited to 16 concurrent computations; above that limit, new images get the pending badge until capacity frees up. S3 reads and writes each time out after 1 second; a slow S3 is treated as a cache miss.
+Background work is deduplicated per image (singleflight) and limited to 16 concurrent registry jobs (tag resolution or score computation), at most 4 per registry host, so one slow or unresponsive registry cannot block badges for other registries. Above that limit, new images get the pending badge until capacity frees up. Scores already in memory or S3 are served without waiting for capacity. A failing revalidation is retried at most once per minute.
+
+Time limits: tag resolution is cancelled after 2 minutes. Every registry HTTP request (badges and the interactive UI alike) has a 10 second connect and TLS handshake timeout, a 15 second timeout for response headers, and a 2 minute limit for the whole request including the body, so a registry that accepts connections but never answers cannot hold a job forever. S3 reads and writes each time out after 1 second; a slow S3 is treated as a cache miss.
 
 | `X-Badge-State` | Meaning | `Cache-Control` |
 |-----------------|---------|-----------------|

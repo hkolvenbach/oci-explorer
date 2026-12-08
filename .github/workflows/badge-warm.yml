@@ -1,10 +1,12 @@
 name: Badge Warm-up
 
-# Keeps the README supply chain score badge warm. The badge score lives in an
-# in-memory cache (10 min fresh, 24h stale-while-revalidate) that is lost on
-# Fly machine restarts; this re-primes it so GitHub's camo proxy never hits a
-# cold computation. Fails loudly if the badge does not recover. Not a
-# required check.
+# Keeps the README supply chain score badge warm and checks that it works.
+# Badge scores are cached per image digest (memory + S3, no expiry) and
+# revalidated in the background when older than 10 minutes; this run keeps
+# the in-memory layer populated after Fly restarts, triggers revalidation so
+# newly attached referrers (signatures, attestations, VEX) show up, and
+# verifies that GitHub's camo proxy (~4s timeout) gets a real score quickly.
+# Fails loudly if the badge does not recover. Not a required check.
 on:
   schedule:
     - cron: '17 */4 * * *'

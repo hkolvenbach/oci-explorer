@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/google/go-containerregistry/pkg/name"
@@ -23,10 +24,11 @@ const (
 	badgeDigestTTL      = 5 * time.Minute            // tag -> digest memo lifetime (tags are mutable)
 	badgeStoreTTL       = 100 * 365 * 24 * time.Hour // S3 TTL: effectively no expiry
 	badgeComputeBudget  = 3 * time.Second            // max time a request waits on a cache miss
-	badgeComputeTimeout = 2 * time.Minute            // max time a background computation may run
+	badgeComputeTimeout = 2 * time.Minute            // context deadline for background work (see badgeCache.compute)
 	badgeStoreTimeout   = time.Second                // max time for one S3 Get/Set
 	badgeMaxEntries     = 1000                       // LRU size of each in-memory layer
-	badgeMaxInFlight    = 16                         // max concurrent loads/refreshes (outbound registry load)
+	badgeMaxInFlight    = 16                         // max concurrent registry jobs (resolve or compute)
+	badgeMaxPerHost     = 4                          // max concurrent registry jobs per registry host
 	badgeCacheControl   = "public, max-age=300"
 	badgeStoreKeyPrefix = "badge/"
 )
@@ -85,6 +87,10 @@ type loaded struct {
 // older than freshTTL are served immediately and revalidated in the
 // background. Only the tag -> digest resolution is kept short (digestTTL).
 type badgeCache struct {
+	// compute and resolve receive a context bounded by computeTimeout and
+	// cancelled by Close. resolve honors it; the production compute
+	// (registry.Client.InspectImage) does not take a context and is bounded
+	// by the registry package's HTTP transport timeouts instead.
 	compute func(ctx context.Context, imageRef string) (score.Result, error)
 	resolve func(ctx context.Context, imageRef string) (string, error)
 	now     func() time.Time
@@ -92,13 +98,20 @@ type badgeCache struct {
 
 	freshTTL, errorTTL, digestTTL, budget, computeTimeout, storeTimeout time.Duration
 
-	baseCtx  context.Context // parent of all background work; cancelled by Close
-	cancel   context.CancelFunc
-	inFlight chan struct{} // semaphore bounding concurrent loads/refreshes
+	baseCtx context.Context // parent of all background work; cancelled by Close
+	cancel  context.CancelFunc
+
+	// Registry job slots: at most maxInFlight overall and maxPerHost per
+	// registry host, so one slow or hostile registry cannot starve others.
+	slotMu                  sync.Mutex
+	active                  int
+	perHost                 map[string]int
+	maxInFlight, maxPerHost int
 
 	entries  *lru.Cache[string, badgeEntry]   // repo@digest -> score
 	failures *lru.Cache[string, badgeFailure] // normalized ref -> recent failure
 	digests  *lru.Cache[string, digestEntry]  // normalized ref -> digest
+	attempts *lru.Cache[string, time.Time]    // repo@digest -> last revalidation attempt
 	group    singleflight.Group
 }
 
@@ -120,10 +133,13 @@ func newBadgeCache(
 		storeTimeout:   badgeStoreTimeout,
 		baseCtx:        ctx,
 		cancel:         cancel,
-		inFlight:       make(chan struct{}, badgeMaxInFlight),
+		perHost:        make(map[string]int),
+		maxInFlight:    badgeMaxInFlight,
+		maxPerHost:     badgeMaxPerHost,
 		entries:        mustLRU[badgeEntry](badgeMaxEntries),
 		failures:       mustLRU[badgeFailure](badgeMaxEntries),
 		digests:        mustLRU[digestEntry](badgeMaxEntries),
+		attempts:       mustLRU[time.Time](badgeMaxEntries),
 	}
 }
 
@@ -150,19 +166,22 @@ func (c *badgeCache) Get(ctx context.Context, imageRef string) (score.Result, ba
 	}
 	ref := parsed.Name()
 
+	// fallback is the score of the previously resolved digest. It is served
+	// (without revalidation, since the tag may have moved) when the tag
+	// cannot be re-resolved in time.
 	var fallback *loaded
 	if d, ok := c.digests.Get(ref); ok {
 		if e, ok := c.entries.Get(d.digestRef); ok {
 			l := loaded{entry: e, key: d.digestRef, state: badgeFresh}
 			if c.now().Sub(d.at) < c.digestTTL {
-				return c.serve(l)
+				return c.serve(l, true)
 			}
 			fallback = &l
 		}
 	}
 	if f, ok := c.failures.Get(ref); ok && c.now().Sub(f.at) < c.errorTTL {
 		if fallback != nil {
-			return c.serve(*fallback)
+			return c.serve(*fallback, false)
 		}
 		return score.Result{}, badgeError, f.err
 	}
@@ -170,12 +189,12 @@ func (c *badgeCache) Get(ctx context.Context, imageRef string) (score.Result, ba
 	timer := time.NewTimer(c.budget)
 	defer timer.Stop()
 	select {
-	case res := <-c.group.DoChan("load:"+ref, func() (any, error) { return c.load(ref) }):
+	case res := <-c.group.DoChan("load:"+ref, func() (any, error) { return c.load(parsed) }):
 		switch {
 		case res.Err == nil:
-			return c.serve(res.Val.(loaded))
+			return c.serve(res.Val.(loaded), true)
 		case fallback != nil:
-			return c.serve(*fallback)
+			return c.serve(*fallback, false)
 		case errors.Is(res.Err, errBadgeBusy):
 			return score.Result{}, badgePending, nil
 		default:
@@ -185,16 +204,18 @@ func (c *badgeCache) Get(ctx context.Context, imageRef string) (score.Result, ba
 	case <-ctx.Done():
 	}
 	if fallback != nil {
-		return c.serve(*fallback)
+		return c.serve(*fallback, false)
 	}
 	return score.Result{}, badgePending, nil
 }
 
-// serve returns a cached entry and starts a background revalidation when it
-// is older than freshTTL.
-func (c *badgeCache) serve(l loaded) (score.Result, badgeState, error) {
+// serve returns a cached entry. If revalidate is set and the entry is older
+// than freshTTL, a background revalidation is started.
+func (c *badgeCache) serve(l loaded, revalidate bool) (score.Result, badgeState, error) {
 	if c.now().Sub(l.entry.ComputedAt) >= c.freshTTL {
-		c.refresh(l.key)
+		if revalidate {
+			c.refresh(l.key)
+		}
 		if l.state == badgeFresh {
 			l.state = badgeStale
 		}
@@ -202,40 +223,59 @@ func (c *badgeCache) serve(l loaded) (score.Result, badgeState, error) {
 	return l.entry.Result, l.state, nil
 }
 
-// acquire takes an in-flight slot without blocking.
-func (c *badgeCache) acquire() bool {
-	select {
-	case c.inFlight <- struct{}{}:
-		return true
-	default:
+// acquire takes a registry job slot for host without blocking.
+func (c *badgeCache) acquire(host string) bool {
+	c.slotMu.Lock()
+	defer c.slotMu.Unlock()
+	if c.active >= c.maxInFlight || c.perHost[host] >= c.maxPerHost {
 		return false
+	}
+	c.active++
+	c.perHost[host]++
+	return true
+}
+
+func (c *badgeCache) release(host string) {
+	c.slotMu.Lock()
+	defer c.slotMu.Unlock()
+	c.active--
+	if c.perHost[host]--; c.perHost[host] <= 0 {
+		delete(c.perHost, host)
 	}
 }
 
-func (c *badgeCache) release() { <-c.inFlight }
+// busySlots returns the number of registry job slots in use.
+func (c *badgeCache) busySlots() int {
+	c.slotMu.Lock()
+	defer c.slotMu.Unlock()
+	return c.active
+}
 
 // load resolves ref to its digest, then serves from memory, the S3 store or
 // a fresh computation. It runs inside singleflight on a context detached
-// from the request.
-func (c *badgeCache) load(ref string) (loaded, error) {
-	if !c.acquire() {
-		return loaded{}, errBadgeBusy
-	}
-	defer c.release()
+// from the request. Only registry work (resolving a tag, computing a score)
+// takes a job slot; memory and S3 lookups never wait for one, so stored
+// scores are served even while slow registries occupy every slot.
+func (c *badgeCache) load(parsed name.Reference) (loaded, error) {
 	ctx, cancel := context.WithTimeout(c.baseCtx, c.computeTimeout)
 	defer cancel()
+	ref := parsed.Name()
+	host := parsed.Context().RegistryStr()
 
-	parsed, err := name.ParseReference(ref)
-	if err != nil {
-		return loaded{}, err
+	key := ref
+	if _, isDigest := parsed.(name.Digest); !isDigest {
+		if !c.acquire(host) {
+			return loaded{}, errBadgeBusy
+		}
+		digest, err := c.resolve(ctx, ref)
+		c.release(host)
+		if err != nil {
+			c.fail(ref, err)
+			return loaded{}, err
+		}
+		key = parsed.Context().Digest(digest).Name()
+		c.digests.Add(ref, digestEntry{digestRef: key, digest: digest, at: c.now()})
 	}
-	digest, err := c.resolve(ctx, ref)
-	if err != nil {
-		c.fail(ref, err)
-		return loaded{}, err
-	}
-	key := parsed.Context().Digest(digest).Name()
-	c.digests.Add(ref, digestEntry{digestRef: key, digest: digest, at: c.now()})
 
 	if e, ok := c.entries.Get(key); ok {
 		return loaded{entry: e, key: key, state: badgeFresh}, nil
@@ -244,6 +284,11 @@ func (c *badgeCache) load(ref string) (loaded, error) {
 		c.put(key, e)
 		return loaded{entry: e, key: key, state: badgeStored}, nil
 	}
+
+	if !c.acquire(host) {
+		return loaded{}, errBadgeBusy
+	}
+	defer c.release(host)
 	e, err := c.computeAndStore(ctx, key)
 	if err != nil {
 		c.fail(ref, err)
@@ -253,15 +298,24 @@ func (c *badgeCache) load(ref string) (loaded, error) {
 }
 
 // refresh revalidates the score for key (repo@digest) in the background,
-// deduplicated per key and bounded by the in-flight limit (a no-op when the
-// limit is reached; a later request retries). Failures leave the cached
-// entry untouched.
+// deduplicated per key, bounded by the job slots (a no-op when none is free)
+// and attempted at most once per errorTTL, so a failing revalidation is not
+// retried on every request. Failures leave the cached entry untouched.
 func (c *badgeCache) refresh(key string) {
+	if last, ok := c.attempts.Get(key); ok && c.now().Sub(last) < c.errorTTL {
+		return
+	}
+	c.attempts.Add(key, c.now())
 	c.group.DoChan("refresh:"+key, func() (any, error) {
-		if !c.acquire() {
+		parsed, err := name.ParseReference(key)
+		if err != nil {
+			return nil, err
+		}
+		host := parsed.Context().RegistryStr()
+		if !c.acquire(host) {
 			return nil, errBadgeBusy
 		}
-		defer c.release()
+		defer c.release(host)
 		ctx, cancel := context.WithTimeout(c.baseCtx, c.computeTimeout)
 		defer cancel()
 		e, err := c.computeAndStore(ctx, key)

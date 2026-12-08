@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"runtime"
 	"strings"
 	"sync"
@@ -242,8 +243,10 @@ func TestBadgeCache(t *testing.T) {
 				waitFor(t, "compute start", func() bool { return f.calls.Load() >= 1 })
 				close(f.release)
 				wg.Wait()
-				if n, r := f.calls.Load(), f.resolves.Load(); n != 1 || r != 1 {
-					t.Errorf("compute calls = %d, resolves = %d, want 1 and 1", n, r)
+				// A goroutine scheduled after the load finished may re-resolve
+				// the tag, but the score is computed exactly once.
+				if n := f.calls.Load(); n != 1 {
+					t.Errorf("compute calls = %d, want 1", n)
 				}
 			},
 		},
@@ -279,7 +282,7 @@ func TestBadgeCache(t *testing.T) {
 				clock.Advance(badgeFreshTTL + time.Second)
 				mustGet(t, c, testBadgeRef, badgeStale, "A")
 				waitFor(t, "refresh attempt", func() bool { return f.calls.Load() == 2 })
-				waitFor(t, "refresh done", func() bool { return len(c.inFlight) == 0 })
+				waitFor(t, "refresh done", func() bool { return c.busySlots() == 0 })
 				mustGet(t, c, testBadgeRef, badgeStale, "A")
 				if e, ok := s.entry(t); !ok || e.Result.Grade != "A" {
 					t.Errorf("stored = %+v %v, want A", e, ok)
@@ -356,7 +359,7 @@ func TestBadgeCache(t *testing.T) {
 				clock.Advance(2 * time.Minute)
 				mustGet(t, c, testBadgeRef, badgeStale, "A")
 				waitFor(t, "refresh", func() bool { return f.calls.Load() == 2 })
-				waitFor(t, "idle", func() bool { return len(c.inFlight) == 0 })
+				waitFor(t, "idle", func() bool { return c.busySlots() == 0 })
 				if r := f.resolves.Load(); r != 1 {
 					t.Errorf("resolves within digest TTL = %d, want 1", r)
 				}
@@ -435,17 +438,95 @@ func TestBadgeCache(t *testing.T) {
 		{
 			name: "concurrent computations are capped",
 			run: func(t *testing.T, c *badgeCache, f *fakeCompute, _ *fakeClock, _ *fakeStore) {
-				for range cap(c.inFlight) {
-					c.inFlight <- struct{}{}
-				}
+				c.maxInFlight = 0
 				mustGet(t, c, testBadgeRef, badgePending, "")
 				if n := f.calls.Load(); n != 0 {
 					t.Errorf("compute calls = %d, want 0 while at capacity", n)
 				}
-				for range cap(c.inFlight) {
-					<-c.inFlight
-				}
+				c.maxInFlight = badgeMaxInFlight
 				mustGet(t, c, testBadgeRef, badgeComputed, "A")
+			},
+		},
+		{
+			name: "one registry host cannot take every slot",
+			run: func(t *testing.T, c *badgeCache, f *fakeCompute, _ *fakeClock, _ *fakeStore) {
+				f.release = make(chan struct{})
+				defer close(f.release)
+				for i := range badgeMaxInFlight {
+					mustGet(t, c, fmt.Sprintf("slow.example.com/app%d:latest", i), badgePending, "")
+				}
+				waitFor(t, "per-host limit reached", func() bool { return c.busySlots() == badgeMaxPerHost })
+				if n := f.calls.Load(); n != badgeMaxPerHost {
+					t.Errorf("compute calls on slow host = %d, want %d", n, badgeMaxPerHost)
+				}
+				c.budget = time.Second
+				f.mu.Lock()
+				f.release = nil // other hosts compute immediately
+				f.mu.Unlock()
+				mustGet(t, c, "other.example.com/app:latest", badgeComputed, "A")
+			},
+		},
+		{
+			name: "slots are released when resolve hits the timeout",
+			run: func(t *testing.T, c *badgeCache, f *fakeCompute, _ *fakeClock, _ *fakeStore) {
+				c.computeTimeout = 50 * time.Millisecond
+				f.slowResolve = true
+				if _, state, _ := c.Get(context.Background(), testBadgeRef); state != badgeError {
+					t.Errorf("state = %q, want %q (resolve timed out)", state, badgeError)
+				}
+				waitFor(t, "slots released", func() bool { return c.busySlots() == 0 })
+			},
+		},
+		{
+			name:      "stored digest is served even when no slot is free",
+			withStore: true,
+			run: func(t *testing.T, c *badgeCache, f *fakeCompute, clock *fakeClock, s *fakeStore) {
+				c.persist(context.Background(), testBadgeKey, badgeEntry{Result: score.Result{Grade: "A"}, ComputedAt: clock.Now()})
+				c.maxInFlight = 0
+				mustGet(t, c, testBadgeKey, badgeStored, "A")
+				if n := f.calls.Load(); n != 0 {
+					t.Errorf("compute calls = %d, want 0", n)
+				}
+			},
+		},
+		{
+			name: "failing revalidation is retried at most once per error TTL",
+			run: func(t *testing.T, c *badgeCache, f *fakeCompute, clock *fakeClock, _ *fakeStore) {
+				mustGet(t, c, testBadgeKey, badgeComputed, "A")
+				f.set("", errBoom)
+				clock.Advance(badgeFreshTTL + time.Second)
+				for range 5 {
+					mustGet(t, c, testBadgeKey, badgeStale, "A")
+					waitFor(t, "idle", func() bool { return c.busySlots() == 0 })
+				}
+				waitFor(t, "first revalidation", func() bool { return f.calls.Load() == 2 })
+				if n := f.calls.Load(); n != 2 {
+					t.Fatalf("compute calls = %d, want 2 (one revalidation)", n)
+				}
+				clock.Advance(badgeErrorTTL)
+				mustGet(t, c, testBadgeKey, badgeStale, "A")
+				waitFor(t, "second revalidation", func() bool { return f.calls.Load() == 3 })
+			},
+		},
+		{
+			name: "fallback for a moved tag is not revalidated",
+			run: func(t *testing.T, c *badgeCache, f *fakeCompute, clock *fakeClock, _ *fakeStore) {
+				mustGet(t, c, testBadgeRef, badgeComputed, "A")
+				clock.Advance(badgeFreshTTL + time.Second) // old score stale, digest memo expired
+				f.mu.Lock()
+				f.digest, f.release = testBadgeDigest2, make(chan struct{})
+				f.mu.Unlock()
+				defer close(f.release)
+				mustGet(t, c, testBadgeRef, badgeStale, "A") // new digest not ready: fallback
+				waitFor(t, "new digest compute", func() bool { return f.calls.Load() == 2 })
+				time.Sleep(20 * time.Millisecond)
+				f.mu.Lock()
+				defer f.mu.Unlock()
+				for _, r := range f.refs[1:] {
+					if r == testBadgeKey {
+						t.Errorf("old digest %s was revalidated", r)
+					}
+				}
 			},
 		},
 		{
@@ -458,7 +539,7 @@ func TestBadgeCache(t *testing.T) {
 				}
 				c.Close()
 				waitFor(t, "goroutines to exit", func() bool { return runtime.NumGoroutine() <= before })
-				waitFor(t, "slots released", func() bool { return len(c.inFlight) == 0 })
+				waitFor(t, "slots released", func() bool { return c.busySlots() == 0 })
 			},
 		},
 	}
@@ -488,4 +569,56 @@ func TestBadgeEntryJSON(t *testing.T) {
 	if !strings.Contains(string(data), `"computedAt"`) || !strings.Contains(string(data), `"grade":"A"`) {
 		t.Errorf("unexpected payload %s", data)
 	}
+}
+
+// TestBadgeHungRegistryDoesNotStarveBadges is the regression test for a
+// registry that accepts TCP connections and never answers: it must not hold
+// job slots past computeTimeout, and stored badges must still be served.
+func TestBadgeHungRegistryDoesNotStarveBadges(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				buf := make([]byte, 4096)
+				for {
+					if _, err := conn.Read(buf); err != nil {
+						return
+					}
+				}
+			}()
+		}
+	}()
+
+	c := newBadgeCache(computeBadgeScore, resolveBadgeDigest, time.Now)
+	defer c.Close()
+	c.budget = 100 * time.Millisecond
+	c.computeTimeout = 300 * time.Millisecond
+	store := newFakeStore()
+	c.store = store
+	data, err := json.Marshal(badgeEntry{Result: score.Result{Grade: "A"}, ComputedAt: time.Now()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.data[badgeStoreKeyPrefix+testBadgeKey] = data
+
+	for i := range badgeMaxInFlight {
+		_, st, _ := c.Get(context.Background(), fmt.Sprintf("%s/evil%d:latest", ln.Addr(), i))
+		if st != badgePending && st != badgeError {
+			t.Errorf("hung registry %d: state %q, want pending or error", i, st)
+		}
+	}
+	if n := c.busySlots(); n > badgeMaxPerHost {
+		t.Errorf("hung host holds %d slots, want <= %d", n, badgeMaxPerHost)
+	}
+	mustGet(t, c, testBadgeKey, badgeStored, "A")
+	waitFor(t, "slots released after computeTimeout", func() bool { return c.busySlots() == 0 })
 }

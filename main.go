@@ -603,8 +603,8 @@ func computeBadgeScore(ctx context.Context, imageRef string) (score.Result, erro
 }
 
 // resolveBadgeDigest resolves a (possibly mutable) image reference to its digest.
-func resolveBadgeDigest(_ context.Context, imageRef string) (string, error) {
-	return registry.ResolveDigest(imageRef)
+func resolveBadgeDigest(ctx context.Context, imageRef string) (string, error) {
+	return registry.ResolveDigestContext(ctx, imageRef)
 }
 
 // badgeScores caches badge scores so README badges render within GitHub
@@ -618,6 +618,7 @@ func writeBadge(w http.ResponseWriter, r *http.Request, contentType string, rend
 	imageRef := r.URL.Query().Get("image")
 	if imageRef == "" {
 		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("X-Badge-State", string(badgeError))
 		writeBytes(w, renderError("error"))
 		return
 	}

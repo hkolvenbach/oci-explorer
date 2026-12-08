@@ -20,6 +20,9 @@ func TestBadgeSVGMissingImage(t *testing.T) {
 	if resp.Header.Get("Content-Type") != "image/svg+xml" {
 		t.Errorf("Content-Type = %q, want image/svg+xml", resp.Header.Get("Content-Type"))
 	}
+	if st := resp.Header.Get("X-Badge-State"); st != string(badgeError) {
+		t.Errorf("X-Badge-State = %q, want %q", st, badgeError)
+	}
 	body := w.Body.String()
 	if !strings.Contains(body, "<svg") {
 		t.Error("response is not SVG")
@@ -36,6 +39,9 @@ func TestBadgeJSONMissingImage(t *testing.T) {
 	handleBadgeJSON(w, req)
 
 	resp := w.Result()
+	if st := resp.Header.Get("X-Badge-State"); st != string(badgeError) {
+		t.Errorf("X-Badge-State = %q, want %q", st, badgeError)
+	}
 	if resp.Header.Get("Content-Type") != "application/json" {
 		t.Errorf("Content-Type = %q, want application/json", resp.Header.Get("Content-Type"))
 	}
