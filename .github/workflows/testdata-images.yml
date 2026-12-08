@@ -1,0 +1,196 @@
+# Publish signed test-fixture images for supply-chain discovery tests.
+#
+# Builds a tiny FROM-scratch image (testdata/fixture-image/) for linux/amd64
+# and linux/arm64 with BuildKit SBOM + max-mode provenance attestations,
+# pushes it to ghcr.io/<owner>/<repo>/testdata and signs + VEX-attests it
+# with cosign keyless in two variants, each its own tag and digest:
+#
+#   cosign-v3-bundle  cosign v3 defaults: Sigstore bundle v0.3 stored via OCI
+#                     referrers. GHCR has no referrers API, so the artifacts
+#                     land in the `sha256-<hex>` referrers tag-schema fallback.
+#   cosign-legacy     --new-bundle-format=false --use-signing-config=false:
+#                     legacy `sha256-<hex>.sig` / `.att` tags, as release.yml.
+#
+# Run manually and rarely (only when a fixture needs to change). Integration
+# tests pin the digests from the job summary, never the tags, so a rerun
+# moves the tags but never silently changes what tests see. Old digests stay
+# pullable as long as their GHCR package versions are not deleted.
+#
+# One-time setup after the first run: set the `testdata` GHCR package to
+# public (Package settings -> Danger Zone -> Change visibility) so tests can
+# pull anonymously.
+
+name: Publish test-fixture images
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: testdata-images
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [cosign-v3-bundle, cosign-legacy]
+    env:
+      VARIANT: ${{ matrix.variant }}
+      OIDC_ISSUER: https://token.actions.githubusercontent.com
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set image name
+        run: |
+          set -euo pipefail
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}/testdata"
+          echo "IMAGE=${IMAGE}" >> "$GITHUB_ENV"
+          # Pin the signer identity to this workflow file in this repo.
+          echo "CERT_IDENTITY_REGEXP=^https://github\\.com/${GITHUB_REPOSITORY}/\\.github/workflows/testdata-images\\.yml@" >> "$GITHUB_ENV"
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.5
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Login to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # The Dockerfile only COPYs a text file, so arm64 needs no QEMU.
+      - name: Build and push fixture image
+        id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: testdata/fixture-image
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: mode=max
+          sbom: true
+          build-args: VARIANT=${{ matrix.variant }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.description=oci-explorer test fixture (${{ matrix.variant }})
+          tags: ${{ env.IMAGE }}:${{ matrix.variant }}
+
+      - name: Write VEX document for this digest
+        env:
+          INDEX_DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          PRODUCT="pkg:oci/testdata@${INDEX_DIGEST}?repository_url=${IMAGE}"
+          jq --arg product "$PRODUCT" \
+            '.statements[].products = [{"@id": $product}]' \
+            testdata/fixture-image/vex.json > vex.json
+          jq -e '.["@context"] == "https://openvex.dev/ns/v0.2.0" and (.statements | length) > 0' vex.json > /dev/null
+          jq . vex.json
+
+      - name: Sign and attest VEX (cosign v3 bundle format)
+        if: matrix.variant == 'cosign-v3-bundle'
+        env:
+          INDEX_DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          cosign sign --yes "${IMAGE}@${INDEX_DIGEST}"
+          cosign attest --yes --type openvex --predicate vex.json "${IMAGE}@${INDEX_DIGEST}"
+
+      - name: Sign and attest VEX (legacy .sig/.att tags)
+        if: matrix.variant == 'cosign-legacy'
+        env:
+          INDEX_DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          cosign sign --yes --new-bundle-format=false --use-signing-config=false \
+            "${IMAGE}@${INDEX_DIGEST}"
+          cosign attest --yes --new-bundle-format=false --use-signing-config=false \
+            --type openvex --predicate vex.json "${IMAGE}@${INDEX_DIGEST}"
+
+      - name: Verify signature, VEX attestation and discovery tags
+        env:
+          INDEX_DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          REF="${IMAGE}@${INDEX_DIGEST}"
+          TAG_PREFIX="sha256-${INDEX_DIGEST#sha256:}"
+          case "$VARIANT" in
+            cosign-v3-bundle) BUNDLE_FLAG="--new-bundle-format=true" ;;
+            cosign-legacy)    BUNDLE_FLAG="--new-bundle-format=false" ;;
+            *) echo "::error::unknown variant ${VARIANT}"; exit 1 ;;
+          esac
+
+          echo "=== cosign verify ==="
+          cosign verify "$BUNDLE_FLAG" \
+            --certificate-identity-regexp="$CERT_IDENTITY_REGEXP" \
+            --certificate-oidc-issuer="$OIDC_ISSUER" \
+            "$REF" > /dev/null
+
+          echo "=== cosign verify-attestation --type openvex ==="
+          cosign verify-attestation "$BUNDLE_FLAG" --type openvex \
+            --certificate-identity-regexp="$CERT_IDENTITY_REGEXP" \
+            --certificate-oidc-issuer="$OIDC_ISSUER" \
+            "$REF" > /dev/null
+
+          if [ "$VARIANT" = "cosign-legacy" ]; then
+            echo "=== assert legacy .sig/.att tags ==="
+            for SUFFIX in sig att; do
+              docker buildx imagetools inspect "${IMAGE}:${TAG_PREFIX}.${SUFFIX}" > /dev/null
+              echo "OK: ${IMAGE}:${TAG_PREFIX}.${SUFFIX}"
+            done
+          else
+            echo "=== assert OCI referrers tag-schema fallback tag ==="
+            # Signature bundle + VEX attestation bundle must both be listed.
+            COUNT=$(docker buildx imagetools inspect --raw "${IMAGE}:${TAG_PREFIX}" \
+              | jq '.manifests | length')
+            if [ "$COUNT" -lt 2 ]; then
+              echo "::error::${IMAGE}:${TAG_PREFIX} lists ${COUNT} referrers, want >= 2 (signature + VEX)"
+              exit 1
+            fi
+            echo "OK: ${IMAGE}:${TAG_PREFIX} lists ${COUNT} referrers"
+            docker buildx imagetools inspect --raw "${IMAGE}:${TAG_PREFIX}" \
+              | jq -c '.manifests[] | {digest, artifactType}'
+          fi
+
+          echo "=== assert BuildKit attestation manifest per platform ==="
+          docker buildx imagetools inspect --raw "$REF" > index.json
+          for PLATFORM_DIGEST in $(jq -r '.manifests[] | select(.platform.architecture != "unknown") | .digest' index.json); do
+            jq -e --arg d "$PLATFORM_DIGEST" \
+              '[.manifests[] | select(.annotations["vnd.docker.reference.type"] == "attestation-manifest" and .annotations["vnd.docker.reference.digest"] == $d)] | length == 1' \
+              index.json > /dev/null
+            echo "OK: attestation manifest for ${PLATFORM_DIGEST}"
+          done
+
+      - name: Job summary
+        env:
+          INDEX_DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### Fixture \`${VARIANT}\`"
+            echo
+            echo "Pin by digest: \`${IMAGE}@${INDEX_DIGEST}\` (tag \`${VARIANT}\`)"
+            echo
+            echo "| Variant | Tag | Manifest | Digest |"
+            echo "|---|---|---|---|"
+            echo "| ${VARIANT} | ${VARIANT} | index | \`${INDEX_DIGEST}\` |"
+            jq -r --arg v "$VARIANT" '.manifests[]
+              | (if .annotations["vnd.docker.reference.type"] == "attestation-manifest"
+                 then "attestation for " + .annotations["vnd.docker.reference.digest"][7:19]
+                 else .platform.os + "/" + .platform.architecture end) as $kind
+              | "| \($v) | \($v) | \($kind) | `\(.digest)` |"' index.json
+          } >> "$GITHUB_STEP_SUMMARY"
