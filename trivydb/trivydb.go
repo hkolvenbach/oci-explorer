@@ -516,8 +516,12 @@ func extractTar(r io.Reader, destDir string) error {
 			return err
 		}
 
-		// Prevent path traversal
-		target := filepath.Join(destDir, filepath.Clean(header.Name))
+		// Prevent path traversal: reject absolute names and any ".." component
+		// before joining, then double-check the joined result.
+		if !filepath.IsLocal(header.Name) {
+			return fmt.Errorf("tar entry %q is not a local path", header.Name)
+		}
+		target := filepath.Join(destDir, header.Name)
 		if !isSubpath(destDir, target) {
 			return fmt.Errorf("tar entry %q escapes destination", header.Name)
 		}

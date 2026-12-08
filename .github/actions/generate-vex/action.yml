@@ -29,7 +29,7 @@ inputs:
   govulncheck-version:
     description: 'govulncheck version'
     required: false
-    default: 'v1.1.4'
+    default: 'v1.10.0'
   vexctl-version:
     description: 'vexctl version'
     required: false

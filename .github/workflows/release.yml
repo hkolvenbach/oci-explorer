@@ -3,6 +3,11 @@ name: Release
 on:
   push:
     branches: [main]
+  # Dependabot PRs are auto-merged with GITHUB_TOKEN, and pushes made with
+  # GITHUB_TOKEN do not trigger workflows. The daily run releases anything
+  # merged that way; it is a no-op when HEAD is already tagged.
+  schedule:
+    - cron: '0 6 * * *'
   workflow_dispatch:
     inputs:
       dry-run:
@@ -30,7 +35,7 @@ jobs:
 
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: "1.26.7"
+          go-version-file: go.mod
 
       - name: Verify dependencies
         run: go mod download && go mod verify
@@ -47,11 +52,24 @@ jobs:
     outputs:
       version: ${{ steps.semver.outputs.version }}
       version_tag: ${{ steps.semver.outputs.version_tag }}
+      should_release: ${{ steps.tagged.outputs.should_release }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Skip if HEAD is already released
+        id: tagged
+        run: |
+          set -euo pipefail
+          EXISTING=$(git tag --points-at HEAD --list 'v*')
+          if [ -n "$EXISTING" ]; then
+            echo "HEAD is already released as: $EXISTING"
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Determine semantic version
         id: semver
@@ -67,6 +85,7 @@ jobs:
   release-binaries:
     runs-on: ubuntu-latest
     needs: [test, version]
+    if: needs.version.outputs.should_release == 'true'
     permissions:
       contents: write
       id-token: write
@@ -80,7 +99,7 @@ jobs:
 
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: "1.26.7"
+          go-version-file: go.mod
 
       - name: Verify dependencies
         run: go mod download && go mod verify
@@ -131,7 +150,7 @@ jobs:
 
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: "1.26.7"
+          go-version-file: go.mod
 
       - name: Install cosign
         uses: sigstore/cosign-installer@cad07c2e89fa2edd6e2d7bab4c1aa38e53f76003 # v4.1.1

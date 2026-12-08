@@ -151,6 +151,13 @@ EOF
 ```
 
 The release workflow runs on every push to main. It computes the next version by scanning all commits since the last tag.
+It also runs daily on a schedule, because Dependabot PRs are auto-merged with `GITHUB_TOKEN` and those merges do not trigger `push` workflows; the scheduled run is a no-op when `HEAD` already carries a `v*` tag.
+
+### Dependabot and Code Scanning
+
+- Dependabot PRs (gomod, npm `/web`, GitHub Actions incl. composite actions, Docker) are auto-merged by `.github/workflows/dependabot-automerge.yml` once the required checks in the `main` ruleset pass: `test`, `lint`, `vulncheck` (CI) and `Analyze (*)` (CodeQL). A failing check leaves the PR open.
+- CodeQL runs as an advanced setup in `.github/workflows/codeql.yml`. The repository's CodeQL "default setup" must stay disabled, otherwise SARIF uploads from the workflow are rejected.
+- The Go version lives only in `go.mod` (workflows use `go-version-file: go.mod`) plus the `golang:` image in the `Dockerfile`. Bump both together when `govulncheck` reports standard-library vulnerabilities.
 
 ### Go Conventions
 
