@@ -34,6 +34,7 @@ All mechanisms run unconditionally on every `InspectImage` call; results are ded
 - Use **table-driven tests** with typed enums for discovery methods and image properties
 - Never use free-form strings where a typed constant can avoid ambiguity
 - Discovery method types are defined in `registry/client_test.go` as `VEXDiscoveryMethod`
+- Supply-chain fixtures live at `ghcr.io/hkolvenbach/oci-explorer/testdata` (tags `cosign-v3-bundle`, `cosign-legacy`): a multi-arch FROM-scratch image with BuildKit SBOM + provenance, cosign keyless signature and OpenVEX attestation in the v3 bundle format (referrers tag-schema fallback) or legacy `.sig`/`.att` tags. They are published by the manually dispatched `.github/workflows/testdata-images.yml` from `testdata/fixture-image/`. Tests must **pin by digest** (from the workflow's job summary), never by tag, so a rerun never silently changes a test
 
 ## Coding Convention: Prefer Typed Constants Over Raw Strings
 

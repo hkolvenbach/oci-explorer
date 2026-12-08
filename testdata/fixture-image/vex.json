@@ -1,0 +1,22 @@
+{
+  "@context": "https://openvex.dev/ns/v0.2.0",
+  "@id": "https://github.com/hkolvenbach/oci-explorer/testdata/fixture-image/vex.json",
+  "author": "hkolvenbach",
+  "timestamp": "2026-12-08T00:00:00Z",
+  "version": 1,
+  "statements": [
+    {
+      "vulnerability": {
+        "name": "CVE-2099-0001"
+      },
+      "products": [
+        {
+          "@id": "pkg:oci/testdata?repository_url=ghcr.io/hkolvenbach/oci-explorer/testdata"
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "Dummy statement for oci-explorer integration tests. The workflow replaces the product @id with the image purl pinned to the published index digest."
+    }
+  ]
+}
