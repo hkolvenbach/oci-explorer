@@ -285,7 +285,7 @@ Content-Type: application/json
 |-------|------|-------------|
 | `type` | string | Classified type: `sbom`, `signature`, `attestation`, `vex`, `vulnerability-scan`, `artifact` |
 | `mediaType` | string | Artifact media type |
-| `digest` | string | Artifact digest |
+| `digest` | string | Artifact digest. For Docker BuildKit attestations this is the attestation manifest digest, so the SBOM and provenance rows of one platform share a digest (they differ in `type` and `artifactType`) |
 | `size` | integer | Artifact size in bytes |
 | `artifactType` | string | OCI artifact type URI |
 | `annotations` | object | Artifact annotations |

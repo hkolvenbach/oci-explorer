@@ -338,31 +338,9 @@ func (c *Client) PopulateReferrers(info *ImageInfo) {
 		return
 	}
 
-	var (
-		referrersMu     sync.Mutex
-		referrers       []Referrer
-		existingDigests = make(map[string]bool)
-	)
-
-	addReferrers := func(newReferrers []Referrer) {
-		referrersMu.Lock()
-		defer referrersMu.Unlock()
-		for _, r := range newReferrers {
-			if !existingDigests[r.Digest] {
-				existingDigests[r.Digest] = true
-				referrers = append(referrers, r)
-			}
-		}
-	}
-
-	addReferrer := func(r Referrer) {
-		referrersMu.Lock()
-		defer referrersMu.Unlock()
-		if !existingDigests[r.Digest] {
-			existingDigests[r.Digest] = true
-			referrers = append(referrers, r)
-		}
-	}
+	collector := newReferrerCollector()
+	addReferrers := collector.add
+	addReferrer := func(r Referrer) { collector.add([]Referrer{r}) }
 
 	g, _ := errgroup.WithContext(context.Background())
 
@@ -398,45 +376,39 @@ func (c *Client) PopulateReferrers(info *ImageInfo) {
 
 			// Check for Docker BuildKit attestation manifests (used by Kairos and other images)
 			// These have annotation vnd.docker.reference.type: attestation-manifest
-			if refType, ok := m.Annotations["vnd.docker.reference.type"]; ok && refType == "attestation-manifest" {
+			if m.Annotations[dockerReferenceTypeAnnotation] == dockerReferenceTypeAttestationManifest {
 				// Get the platform digest this attestation is linked to
-				platformDigest := m.Annotations["vnd.docker.reference.digest"]
+				platformDigest := m.Annotations[dockerReferenceDigestAnnotation]
 				if platformDigest == "" {
-					logVerbose("Attestation manifest %s missing vnd.docker.reference.digest annotation", truncateDigest(m.Digest))
+					logVerbose("Attestation manifest %s missing %s annotation", truncateDigest(m.Digest), dockerReferenceDigestAnnotation)
 				} else {
 					logVerbose("Found BuildKit attestation manifest: %s (linked to platform %s)",
 						truncateDigest(m.Digest), truncateDigest(platformDigest))
 				}
 
+				// Always expand the attestation manifest, even if the platform
+				// referrers call has already reported it as a generic row: the
+				// collector replaces generic rows for expanded manifests (#282).
 				g.Go(func() error {
-					attestationDigest := m.Digest           // capture attestation digest
-					attestationAnnotations := m.Annotations // capture annotations
-
-					referrersMu.Lock()
-					alreadyAdded := existingDigests[attestationDigest]
-					referrersMu.Unlock()
-
-					if !alreadyAdded {
-						// Fetch the attestation manifest to inspect its layers for SBOM info
-						attestationReferrers, err := c.extractAttestationInfo(ref, attestationDigest, m.Size, attestationAnnotations)
-						if err != nil {
-							logVerbose("Failed to extract attestation info: %v", err)
-							return nil // Non-fatal
-						}
-						for _, r := range attestationReferrers {
-							// Ensure the platform reference digest annotation is preserved
-							if r.Annotations == nil {
-								r.Annotations = make(map[string]string)
-							}
-							// Explicitly set the reference digest if it's in the attestation annotations
-							if refDigest, ok := attestationAnnotations["vnd.docker.reference.digest"]; ok {
-								r.Annotations["vnd.docker.reference.digest"] = refDigest
-							}
-							addReferrer(r)
-							logVerbose("  Found attestation referrer: type=%s, digest=%s, platform=%s",
-								r.Type, truncateDigest(r.Digest), truncateDigest(r.Annotations["vnd.docker.reference.digest"]))
-						}
+					// Fetch the attestation manifest to inspect its layers for SBOM info
+					attestationReferrers, err := c.extractAttestationInfo(ref, m.Digest, m.Size, m.Annotations)
+					if err != nil {
+						logVerbose("Failed to extract attestation info: %v", err)
+						return nil // Non-fatal
 					}
+					for i := range attestationReferrers {
+						r := &attestationReferrers[i]
+						// Ensure the platform reference digest annotation is preserved
+						if r.Annotations == nil {
+							r.Annotations = make(map[string]string)
+						}
+						if platformDigest != "" {
+							r.Annotations[dockerReferenceDigestAnnotation] = platformDigest
+						}
+						logVerbose("  Found attestation referrer: type=%s, digest=%s, platform=%s",
+							r.Type, truncateDigest(r.Digest), truncateDigest(platformDigest))
+					}
+					collector.addExpanded(m.Digest, attestationReferrers)
 					return nil
 				})
 			}
@@ -493,10 +465,10 @@ func (c *Client) PopulateReferrers(info *ImageInfo) {
 			logVerbose("Error fetching cosign tag artifacts for %s: %v", truncateDigest(d), err)
 			continue
 		}
-		for _, r := range cosignRefs {
-			addReferrer(r)
-		}
+		addReferrers(cosignRefs)
 	}
+
+	referrers := collector.result()
 
 	// Enrich signature referrers with certificate info
 	for i := range referrers {
