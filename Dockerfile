@@ -39,13 +39,14 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
 # Trivy stage — download pinned release for the target platform
 FROM alpine:3.25 AS trivy-dl
 
-ARG TRIVY_VERSION=0.73.0
+ARG TRIVY_VERSION=0.77.0
 
 RUN apk add --no-cache curl
-RUN curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin v${TRIVY_VERSION}
+RUN curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/v${TRIVY_VERSION}/contrib/install.sh | sh -s -- -b /usr/local/bin v${TRIVY_VERSION}
 
 # Runtime stage — distroless (zero CVEs, no shell, no package manager)
-FROM gcr.io/distroless/static-debian12
+# Pinned by digest; Dependabot (docker ecosystem) proposes digest updates.
+FROM gcr.io/distroless/static-debian13@sha256:4c2cd1dee442c9a99924a378c7c126fac8fef14771579ef567c3f2bdd7a5122a
 
 WORKDIR /app
 

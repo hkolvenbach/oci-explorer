@@ -103,3 +103,16 @@ jobs:
             --title "$TITLE" \
             --body-file issue-body.md \
             --label "vulnerability"
+
+      - name: Close resolved issues
+        if: fromJSON(steps.scan.outputs.fixable_count) == 0
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          EXISTING=$(gh issue list --label "vulnerability" --state open --limit 100 --json number --jq '.[].number')
+          for NUM in $EXISTING; do
+            gh issue close "$NUM" --reason completed \
+              --comment "Resolved: the $(date -u +%Y-%m-%d) daily scan of the latest image found no fixable vulnerabilities."
+          done

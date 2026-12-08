@@ -218,15 +218,17 @@ This does three things:
 
 1. **Go modules** — runs `go get -u ./...` then `go mod tidy`
 2. **npm packages** — runs `npm update` in `web/`
-3. **Trivy** — queries the GitHub API for the latest release and updates the pinned version in `Makefile` and `.devcontainer/post-create.sh`
+3. **Trivy** — queries the GitHub API for the latest release and updates every pinned copy listed below
 
-The Trivy version is pinned in three places (kept in sync by `make upgrade`):
+The Trivy version is pinned in five places (kept in sync by `make upgrade`):
 
 | File | Variable |
 |------|----------|
 | `Makefile` | `TRIVY_VERSION ?= x.y.z` — passed as `--build-arg` to Docker |
 | `.devcontainer/post-create.sh` | `TRIVY_VERSION=x.y.z` — used during devcontainer setup |
 | `Dockerfile` | `ARG TRIVY_VERSION=x.y.z` — default, overridden by the Makefile build-arg |
+| `.github/actions/setup-trivy/action.yml` | `default: 'x.y.z'` — Trivy used in CI and release |
+| `docker-compose.dev.yml` | `TRIVY_VERSION: "x.y.z"` — local Docker dev build |
 
 After running `make upgrade`, review the changes with `git diff`, run `make test`, and commit.
 

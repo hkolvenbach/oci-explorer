@@ -10,7 +10,7 @@ PLATFORMS=linux/amd64 linux/arm64 darwin/amd64 darwin/arm64
 DOCKER_IMAGE=ghcr.io/hkolvenbach/oci-explorer
 DOCKER_PLATFORMS=linux/amd64,linux/arm64
 PORT ?= 8080
-TRIVY_VERSION ?= 0.73.0
+TRIVY_VERSION ?= 0.77.0
 
 all: deps build
 
@@ -112,7 +112,10 @@ upgrade:
 		echo "  Trivy: $$CURRENT -> $$LATEST"; \
 		sed -i.bak "s/TRIVY_VERSION ?= $$CURRENT/TRIVY_VERSION ?= $$LATEST/" Makefile && rm -f Makefile.bak; \
 		sed -i.bak "s/TRIVY_VERSION=$$CURRENT/TRIVY_VERSION=$$LATEST/" .devcontainer/post-create.sh && rm -f .devcontainer/post-create.sh.bak; \
-		echo "  Updated Makefile and .devcontainer/post-create.sh"; \
+		sed -i.bak "s/ARG TRIVY_VERSION=$$CURRENT/ARG TRIVY_VERSION=$$LATEST/" Dockerfile && rm -f Dockerfile.bak; \
+		sed -i.bak "s/default: '$$CURRENT'/default: '$$LATEST'/" .github/actions/setup-trivy/action.yml && rm -f .github/actions/setup-trivy/action.yml.bak; \
+		sed -i.bak "s/TRIVY_VERSION: \"$$CURRENT\"/TRIVY_VERSION: \"$$LATEST\"/" docker-compose.dev.yml && rm -f docker-compose.dev.yml.bak; \
+		echo "  Updated Makefile, Dockerfile, setup-trivy action, docker-compose.dev.yml and .devcontainer/post-create.sh"; \
 	else \
 		echo "  Trivy is already at latest ($$CURRENT)"; \
 	fi
