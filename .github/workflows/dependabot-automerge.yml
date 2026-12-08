@@ -3,6 +3,13 @@ name: Dependabot auto-merge
 # Enables GitHub auto-merge on Dependabot PRs. The PR is merged only after
 # every required status check in the "main" ruleset (CI test/lint/vulncheck
 # and CodeQL) passes; a failing check leaves the PR open for a human.
+#
+# GITHUB_TOKEN can never merge a PR that changes .github/workflows (every
+# github-actions bump does), and merges made with it do not trigger push
+# workflows. Store a fine-grained PAT for this repo with Contents,
+# Pull requests and Workflows read/write as the *Dependabot* secret
+# DEPENDABOT_AUTOMERGE_TOKEN to cover both; without it, only non-workflow
+# updates auto-merge.
 
 on:
   pull_request:
@@ -25,7 +32,7 @@ jobs:
 
       - name: Enable auto-merge (squash)
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.DEPENDABOT_AUTOMERGE_TOKEN || secrets.GITHUB_TOKEN }}
           PR_URL: ${{ github.event.pull_request.html_url }}
           UPDATE_TYPE: ${{ steps.metadata.outputs.update-type }}
         run: |
